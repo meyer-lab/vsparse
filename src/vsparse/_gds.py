@@ -34,9 +34,10 @@ import numpy as np
 
 from vsparse import _compression, _huffman, _io, _stats
 from vsparse._cuda import (
+    _APPLY_G_SRC,
+    _C_TYPES,
     DEVICE_DTYPE,
     CudaNormalizedView,
-    _C_TYPES,
     _index_dtype,
     _pointer_dtype,
     _prep_dense,
@@ -44,11 +45,9 @@ from vsparse._cuda import (
     _require_cupy,
     _sm_count,
 )
+from vsparse._indexutils import nnz_blocks
 from vsparse._norm_common import (
     DEFAULT_RECIPE,
-    G_LOG1P,
-    G_LOG1P_1000X,
-    G_SQRT,
     Recipe,
     _row_gene_scales,
     resolve_recipe,
@@ -144,17 +143,10 @@ extern "C" __global__ void huffman_decode_rows(
 }}}}
 """
 
-_COL_STATS_SRC = f"""
-typedef {{idx_t}} idx_t;
-typedef {{ptr_t}} ptr_t;
-
-__device__ __forceinline__ float apply_g(const float x, const int g_code) {{{{
-    if (g_code == {G_LOG1P}) return log1pf(x);
-    if (g_code == {G_LOG1P_1000X}) return log10f(1.0f + 1000.0f * x);
-    if (g_code == {G_SQRT}) return x > 0.0f ? sqrtf(x) : 0.0f;
-    return x;
-}}}}
-
+_COL_STATS_SRC = (
+    "typedef {idx_t} idx_t;\ntypedef {ptr_t} ptr_t;\n"
+    + _APPLY_G_SRC.replace("{", "{{").replace("}", "}}")
+    + """
 extern "C" __global__ void accumulate_col_stats_csr(
     const ptr_t* __restrict__ major_ptr,
     const float* __restrict__ values,
@@ -166,29 +158,30 @@ extern "C" __global__ void accumulate_col_stats_csr(
     const long long n_rows,
     double* __restrict__ col_sum,
     double* __restrict__ col_sumsq)
-{{{{
+{{
     const long long stride = (long long)gridDim.x * blockDim.x;
     for (long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-         r < n_rows; r += stride) {{{{
+         r < n_rows; r += stride) {{
         const float rs = row_scale[r];
         const long long g_start = major_ptr[r];
         const long long g_end = major_ptr[r + 1];
-        for (long long g = g_start; g < g_end; ++g) {{{{
+        for (long long g = g_start; g < g_end; ++g) {{
             const float v = values[g];
             const long long k_start = value_ptr[g];
             const long long k_end = value_ptr[g + 1];
-            for (long long k = k_start; k < k_end; ++k) {{{{
+            for (long long k = k_start; k < k_end; ++k) {{
                 const unsigned int col = (unsigned int)indices[k];
                 const float gs = gene_scale[col];
                 if (!(gs > 0.0f)) continue;
                 const double y = (double)apply_g(v / rs / gs, g_code);
                 atomicAdd(col_sum + col, y);
                 atomicAdd(col_sumsq + col, y * y);
-            }}}}
-        }}}}
-    }}}}
-}}}}
+            }}
+        }}
+    }}
+}}
 """
+)
 
 
 @functools.cache
@@ -266,7 +259,7 @@ class _BlockReader:
     def __init__(self, path: Path, ds: h5py.Dataset) -> None:
         self._path = str(path)
         self._ds = ds
-        self._file_offset = _huffman._h5_contiguous_offset(ds)
+        self._file_offset = _compression.h5_contiguous_offset(ds)
         self._cufile: Any = None
         self._fd: int | None = None
 
@@ -312,17 +305,8 @@ def _compute_blocks(
     packed_len: int,
     max_nnz: int,
 ) -> list[_BlockMeta]:
-    n_rows = major_ptr.shape[0] - 1
-    if n_rows == 0:
-        return []
-    slice_nnz = value_ptr[major_ptr]
     blocks: list[_BlockMeta] = []
-    pos = 0
-    while pos < n_rows:
-        target = int(slice_nnz[pos]) + max_nnz
-        nxt = int(np.searchsorted(slice_nnz, target, side="right") - 1)
-        if nxt <= pos:
-            nxt = pos + 1
+    for pos, nxt in nnz_blocks(major_ptr, value_ptr, max_nnz):
         g0 = int(major_ptr[pos])
         g1 = int(major_ptr[nxt])
         nnz = int(value_ptr[g1] - value_ptr[g0])
@@ -331,7 +315,6 @@ def _compute_blocks(
         byte0 = b0 >> 3
         byte1 = min(((b1 + 7) >> 3) + _huffman.PAD_BYTES, packed_len) if b1 > b0 else byte0
         blocks.append(_BlockMeta(pos, nxt, g0, g1, nnz, byte0, byte1, byte0 * 8))
-        pos = nxt
     return blocks
 
 
@@ -445,6 +428,19 @@ class CudaStreamedView:
         arr = _io._make_read_ivcs_v2(VCSRArray)(elem, _reader=None)
         return arr.stats
 
+    def _upload_block_meta(self, blk: _BlockMeta) -> tuple[Any, Any, Any, Any]:
+        """Transfer one block's rebased pointers, values, and bit offsets onto the device."""
+        cp = self._cp
+        return (
+            cp.asarray(self._major_ptr[blk.r0 : blk.r1 + 1] - blk.g0, dtype=self._ptr_dtype),
+            cp.asarray(self._values[blk.g0 : blk.g1], dtype=DEVICE_DTYPE),
+            cp.asarray(
+                self._value_ptr[blk.g0 : blk.g1 + 1] - self._value_ptr[blk.g0],
+                dtype=self._ptr_dtype,
+            ),
+            cp.asarray(self._bit_offsets[blk.r0 : blk.r1 + 1], dtype=cp.int64),
+        )
+
     def _populate_residency_cache(self, remaining_budget: int) -> None:
         cp = self._cp
         used = 0
@@ -458,23 +454,12 @@ class CudaStreamedView:
                 break
             packed_dev = cp.zeros(packed_bytes, dtype=cp.uint8)
             self._reader.read_into_device(blk.byte0, blk.byte1, packed_dev, cp.cuda.Stream.null)
-            self._resident[idx] = _ResidentBlock(
-                major_ptr=cp.asarray(
-                    self._major_ptr[blk.r0 : blk.r1 + 1] - blk.g0, dtype=self._ptr_dtype
-                ),
-                values=cp.asarray(self._values[blk.g0 : blk.g1], dtype=DEVICE_DTYPE),
-                value_ptr=cp.asarray(
-                    self._value_ptr[blk.g0 : blk.g1 + 1] - self._value_ptr[blk.g0],
-                    dtype=self._ptr_dtype,
-                ),
-                packed=packed_dev,
-                bit_offsets=cp.asarray(self._bit_offsets[blk.r0 : blk.r1 + 1], dtype=cp.int64),
-            )
+            mp_d, val_d, vp_d, bo_d = self._upload_block_meta(blk)
+            self._resident[idx] = _ResidentBlock(mp_d, val_d, vp_d, packed_dev, bo_d)
             used += blk_bytes
 
     def _prepare_block(self, idx: int, slot: int) -> tuple[Any, Any, Any, Any, _BlockMeta]:
         """Decode block ``idx`` into scratch ``slot`` on ``self._streams[slot]``."""
-        cp = self._cp
         blk = self._blocks[idx]
         stream = self._streams[slot]
         with stream:
@@ -488,15 +473,7 @@ class CudaStreamedView:
                     rb.bit_offsets,
                 )
             else:
-                mp_d = cp.asarray(
-                    self._major_ptr[blk.r0 : blk.r1 + 1] - blk.g0, dtype=self._ptr_dtype
-                )
-                val_d = cp.asarray(self._values[blk.g0 : blk.g1], dtype=DEVICE_DTYPE)
-                vp_d = cp.asarray(
-                    self._value_ptr[blk.g0 : blk.g1 + 1] - self._value_ptr[blk.g0],
-                    dtype=self._ptr_dtype,
-                )
-                bo_d = cp.asarray(self._bit_offsets[blk.r0 : blk.r1 + 1], dtype=cp.int64)
+                mp_d, val_d, vp_d, bo_d = self._upload_block_meta(blk)
                 nbytes = blk.byte1 - blk.byte0
                 staging = self._packed_staging[slot]
                 if nbytes > 0:

@@ -72,6 +72,8 @@ __all__ = [
     "RECIPES",
     "NormalizedViewBase",
     "Recipe",
+    "VCSCArrayNormalized",
+    "VCSRArrayNormalized",
     "resolve_recipe",
 ]
 
@@ -827,16 +829,7 @@ class NormalizedViewBase:
         self.gene_scale = gene_scale
         self.col_mean = col_mean
         self.col_post_scale = col_post_scale
-        self._init_extra()
         return self
-
-    def _init_extra(self) -> None:
-        """Hook for subclasses with extra per-instance state to initialize.
-
-        ``__init__`` normally initializes that state itself; :meth:`from_stats`
-        builds an instance via ``object.__new__`` instead, bypassing it, so it
-        calls this explicitly. A no-op here; overridden where needed.
-        """
 
     # -- recipe-facing statistics (a/b/c/s, as named in the issue) -------------
 
@@ -1179,6 +1172,20 @@ class NormalizedViewBase:
             scaled = np.where(gs > 0.0, dense_raw / rs / gs, 0.0)
         return (_g_np(scaled, self.recipe.g_code) - cm) * s
 
+    # -- matrix products ------------------------------------------------------
+
+    def __matmul__(self, other: Any) -> Any:
+        """``self @ other`` for a dense ``other`` -- see :mod:`vsparse._vcs_matmul`."""
+        from vsparse._vcs_matmul import normalized_at_dense
+
+        return normalized_at_dense(self, other)
+
+    def __rmatmul__(self, other: Any) -> Any:
+        """``other @ self`` for a dense ``other`` -- see :mod:`vsparse._vcs_matmul`."""
+        from vsparse._vcs_matmul import dense_at_normalized
+
+        return dense_at_normalized(self, other)
+
     # -- explicitly-unsupported operations ------------------------------------
 
     def _unsupported(self, op: str) -> Any:
@@ -1198,3 +1205,17 @@ class NormalizedViewBase:
         return self._unsupported("multiplication")
 
     __rmul__ = __mul__
+
+
+class VCSCArrayNormalized(NormalizedViewBase):
+    """Read-depth-normalized, log-transformed, mean-centered view of a :class:`~vsparse.VCSCArray`."""
+
+    __slots__ = ()
+    _format = "csc"
+
+
+class VCSRArrayNormalized(NormalizedViewBase):
+    """Read-depth-normalized, log-transformed, mean-centered view of a :class:`~vsparse.VCSRArray`."""
+
+    __slots__ = ()
+    _format = "csr"

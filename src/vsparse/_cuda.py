@@ -176,36 +176,40 @@ def _require_cupy() -> Any:
 # differ only in the two substitutions described in the module docstring, and
 # spelling each one out in full would be ~200 lines of near-identical CUDA.
 
-_PREAMBLE = f"""
-#define FULL_MASK 0xffffffffu
-
+_APPLY_G_SRC = f"""
 __device__ __forceinline__ float apply_g(const float x, const int g_code) {{
     if (g_code == {G_LOG1P}) return log1pf(x);
     if (g_code == {G_LOG1P_1000X}) return log10f(1.0f + 1000.0f * x);
     if (g_code == {G_SQRT}) return x > 0.0f ? sqrtf(x) : 0.0f;
     return x;
 }}
+"""
 
+_PREAMBLE = (
+    "#define FULL_MASK 0xffffffffu\n"
+    + _APPLY_G_SRC
+    + """
 // The aligned kernels' inner loop is written once over a vector type VT: a
 // plain float, or a float4 when the width is a multiple of four (see VEC).
-__device__ __forceinline__ void fma_into(float& a, const float d, const float b) {{ a += d * b; }}
-__device__ __forceinline__ void fma_into(float4& a, const float d, const float4 b) {{
+__device__ __forceinline__ void fma_into(float& a, const float d, const float b) { a += d * b; }
+__device__ __forceinline__ void fma_into(float4& a, const float d, const float4 b) {
     a.x += d * b.x; a.y += d * b.y; a.z += d * b.z; a.w += d * b.w;
-}}
-__device__ __forceinline__ float zero_of(float*) {{ return 0.0f; }}
-__device__ __forceinline__ float4 zero_of(float4*) {{ return make_float4(0.f, 0.f, 0.f, 0.f); }}
-__device__ __forceinline__ float shfl_down(const float a, const int off) {{
+}
+__device__ __forceinline__ float zero_of(float*) { return 0.0f; }
+__device__ __forceinline__ float4 zero_of(float4*) { return make_float4(0.f, 0.f, 0.f, 0.f); }
+__device__ __forceinline__ float shfl_down(const float a, const int off) {
     return __shfl_down_sync(FULL_MASK, a, off);
-}}
-__device__ __forceinline__ float4 shfl_down(const float4 a, const int off) {{
+}
+__device__ __forceinline__ float4 shfl_down(const float4 a, const int off) {
     return make_float4(__shfl_down_sync(FULL_MASK, a.x, off), __shfl_down_sync(FULL_MASK, a.y, off),
                        __shfl_down_sync(FULL_MASK, a.z, off), __shfl_down_sync(FULL_MASK, a.w, off));
-}}
-__device__ __forceinline__ void add_into(float& a, const float b) {{ a += b; }}
-__device__ __forceinline__ void add_into(float4& a, const float4 b) {{
+}
+__device__ __forceinline__ void add_into(float& a, const float b) { a += b; }
+__device__ __forceinline__ void add_into(float4& a, const float4 b) {
     a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
-}}
+}
 """
+)
 
 #: The transforms ``apply_g`` implements. A ``g_code`` missing from here would
 #: fall through its final ``return x`` and silently compute the identity, so

@@ -29,7 +29,7 @@ import h5py
 import numpy as np
 import zarr
 
-from vsparse import _compression, _huffman, _ivcsc, _stats
+from vsparse import _huffman, _ivcsc, _stats
 from vsparse._base import VCSCArray, VCSRArray, _VCSBase
 from vsparse._compression import read_array
 from vsparse._indexutils import smallest_index_dtype
@@ -54,8 +54,6 @@ def _raw_dataset_kwargs(group: GroupStorageType) -> dict[str, Any]:
     """Dataset kwargs that store an array uncompressed (and contiguous for HDF5)."""
     if isinstance(group, h5py.Group):
         return {}
-    if _compression._is_zarr_v2():
-        return {"compressor": None}
     return {"compressors": ()}
 
 
