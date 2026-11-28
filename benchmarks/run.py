@@ -57,7 +57,9 @@ def _compare(results: dict[str, dict[str, float]], baselines: dict) -> list[str]
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--set", choices=["fast", "slow", "cuda", "all"], default="fast")
+    parser.add_argument(
+        "--set", choices=["fast", "slow", "downstream", "cuda", "all"], default="fast"
+    )
     parser.add_argument("--case", help="run a single case by name")
     parser.add_argument("--record", action="store_true", help="rewrite baselines.json")
     parser.add_argument("--emit", help=argparse.SUPPRESS)  # internal: run one, print JSON
@@ -75,6 +77,7 @@ def main() -> int:
         chosen = {
             "fast": case_module.FAST,
             "slow": case_module.SLOW,
+            "downstream": case_module.DOWNSTREAM,
             "cuda": case_module.CUDA,
             "all": case_module.ALL,
         }

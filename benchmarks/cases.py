@@ -10,12 +10,16 @@ from benchmarks.harness import (
     best_gpu_time,
     best_time,
     integer_counts_csr,
-    skewed_counts_csr,
+    load_ibdverse_rows,
+    load_ibdverse_top_genes,
     ratio_vs_scipy,
+    require_ibdverse,
+    skewed_counts_csr,
 )
 
 FAST: dict[str, Callable[[], dict[str, float]]] = {}
 SLOW: dict[str, Callable[[], dict[str, float]]] = {}
+DOWNSTREAM: dict[str, Callable[[], dict[str, float]]] = {}
 CUDA: dict[str, Callable[[], dict[str, float]]] = {}
 
 
@@ -26,6 +30,11 @@ def fast(fn):
 
 def slow(fn):
     SLOW[fn.__name__] = fn
+    return fn
+
+
+def downstream(fn):
+    DOWNSTREAM[fn.__name__] = fn
     return fn
 
 
@@ -539,4 +548,269 @@ def _register_cuda_benchmarks() -> None:
 _register_cuda_benchmarks()
 
 
-ALL: dict[str, Callable[[], dict[str, float]]] = {**FAST, **SLOW, **CUDA}
+# -- downstream workloads on IBDverse (issue #82) ----------------------------
+#
+# Real single-cell counts from IBDverse (1.19M cells x 33,538 genes, 3.65B nnz,
+# /opt/IVCSC/full_IBD_cohort.ivcsc.h5ad) exercising the hot paths from 4D-RISE,
+# BAL-Pf2, and cccRISE. Run on the self-hosted runner via `--set downstream`
+# (CPU) and `--set cuda` (RTX 5080).
+
+_IBD_200M_ROWS = 64_595  # ~200M nnz prefix of IBDverse
+_IBD_600M_ROWS = 181_069  # ~600M nnz prefix of IBDverse (4D-RISE block scale)
+_IBD_WIDTH = 16
+
+
+@downstream
+def downstream_ibdverse_norm_matmul_cpu() -> dict[str, float]:
+    """CPU normalized-view matmul & rmatmul at >10% density (~1.19M cells, BAL-Pf2)."""
+    v = load_ibdverse_top_genes(n_genes=1_000)
+    nv = v.normalized("parafac2")
+    delta = nv.to_scipy_sparse(dtype=np.float32)
+    offset = -nv.means
+    rng = np.random.default_rng(0)
+    B = rng.normal(size=(v.shape[1], _IBD_WIDTH))
+    Bl = rng.normal(size=(_IBD_WIDTH, v.shape[0]))
+    corr_rmat = Bl.sum(axis=1)[:, None] * offset[None, :]
+
+    def view_mm() -> np.ndarray:
+        return nv @ B
+
+    def scipy_mm() -> np.ndarray:
+        return delta @ B + (offset @ B)
+
+    def view_rmm() -> np.ndarray:
+        return Bl @ nv
+
+    def scipy_rmm() -> np.ndarray:
+        return Bl @ delta + corr_rmat
+
+    np.testing.assert_allclose(view_mm(), scipy_mm(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(view_rmm(), scipy_rmm(), rtol=1e-4, atol=1e-4)
+
+    t_view_mm = best_time(view_mm, repeat=3)
+    t_scipy_mm = best_time(scipy_mm, repeat=3)
+    t_view_rmm = best_time(view_rmm, repeat=3)
+    t_scipy_rmm = best_time(scipy_rmm, repeat=3)
+    return {
+        "matmul_ratio_vs_scipy": t_view_mm / t_scipy_mm,
+        "rmatmul_ratio_vs_scipy": t_view_rmm / t_scipy_rmm,
+        "density": v.nnz / (v.shape[0] * v.shape[1]),
+        "matmul_seconds": t_view_mm,
+        "rmatmul_seconds": t_view_rmm,
+    }
+
+
+@downstream
+def downstream_ibdverse_load_packed_subset() -> dict[str, float]:
+    """High-selectivity ``load_packed(obs_idx=, var_idx=)`` vs full load + slice (~1.19M cells)."""
+    from vsparse import load_packed
+
+    path = require_ibdverse()
+    n_obs, n_vars = 1_185_861, 33_538
+    rng = np.random.default_rng(0)
+    obs_01 = np.sort(rng.choice(n_obs, size=n_obs // 1000, replace=False))
+    obs_1 = np.sort(rng.choice(n_obs, size=n_obs // 100, replace=False))
+    var_10 = np.sort(rng.choice(n_vars, size=n_vars // 10, replace=False))
+    start = n_obs // 3
+    clustered_1 = np.arange(start, start + n_obs // 100, dtype=np.int64)
+
+    def full_and_slice():
+        ad_full = load_packed(path)
+        assert ad_full.X is not None
+        return ad_full.X[obs_1, :][:, var_10]
+
+    t_full = best_time(full_and_slice, repeat=2)
+    t_obs_01 = best_time(lambda: load_packed(path, obs_idx=obs_01), repeat=3)
+    t_obs1_var10 = best_time(lambda: load_packed(path, obs_idx=obs_1, var_idx=var_10), repeat=3)
+    t_clustered = best_time(lambda: load_packed(path, obs_idx=clustered_1), repeat=3)
+    return {
+        "subset_load_ratio_obs_0.1pct": t_obs_01 / t_full,
+        "subset_load_ratio_obs_1pct_var_10pct": t_obs1_var10 / t_full,
+        "subset_load_ratio_clustered_1pct": t_clustered / t_full,
+        "full_load_seconds": t_full,
+    }
+
+
+@downstream
+def downstream_ibdverse_subsetting() -> dict[str, float]:
+    """Row and column fancy subsetting of VCSR and VCSC on ~200M nnz of IBDverse."""
+    import scipy.sparse as sp
+
+    from vsparse import VCSCArray
+
+    vcsr = load_ibdverse_rows(_IBD_200M_ROWS)
+    csr = vcsr.to_scipy()
+    vcsc = VCSCArray.from_scipy(csr)
+    csc = sp.csc_array(csr)
+
+    rng = np.random.default_rng(0)
+    row_idx = np.sort(rng.choice(vcsr.shape[0], size=vcsr.shape[0] // 10, replace=False))
+    col_idx = np.sort(rng.choice(vcsr.shape[1], size=vcsr.shape[1] // 10, replace=False))
+
+    assert vcsr[row_idx, :].nnz == csr[row_idx, :].nnz
+    assert vcsr[:, col_idx].nnz == csr[:, col_idx].nnz
+    assert vcsc[:, col_idx].nnz == csc[:, col_idx].nnz
+    assert vcsc[row_idx, :].nnz == csc[row_idx, :].nnz
+
+    return {
+        "vcsr_row_subset_ratio_vs_scipy": ratio_vs_scipy(
+            lambda: vcsr[row_idx, :], lambda: csr[row_idx, :], repeat=5
+        ),
+        "vcsr_col_subset_ratio_vs_scipy": ratio_vs_scipy(
+            lambda: vcsr[:, col_idx], lambda: csr[:, col_idx], repeat=5
+        ),
+        "vcsc_col_subset_ratio_vs_scipy": ratio_vs_scipy(
+            lambda: vcsc[:, col_idx], lambda: csc[:, col_idx], repeat=5
+        ),
+        "vcsc_row_subset_ratio_vs_scipy": ratio_vs_scipy(
+            lambda: vcsc[row_idx, :], lambda: csc[row_idx, :], repeat=5
+        ),
+    }
+
+
+@downstream
+def downstream_ibdverse_sum_axes() -> dict[str, float]:
+    """Major-axis (cells) and minor-axis (genes) ``.sum()`` on ~200M nnz of IBDverse."""
+    vcsr = load_ibdverse_rows(_IBD_200M_ROWS)
+    csr = vcsr.to_scipy()
+
+    np.testing.assert_allclose(
+        vcsr.sum(axis=1), np.asarray(csr.sum(axis=1, dtype=np.float64)).ravel(), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        vcsr.sum(axis=0), np.asarray(csr.sum(axis=0, dtype=np.float64)).ravel(), rtol=1e-6
+    )
+
+    t_v_major = best_time(lambda: vcsr.sum(axis=1), repeat=5)
+    t_s_major = best_time(lambda: csr.sum(axis=1, dtype=np.float64), repeat=5)
+    t_v_minor = best_time(lambda: vcsr.sum(axis=0), repeat=5)
+    t_s_minor = best_time(lambda: csr.sum(axis=0, dtype=np.float64), repeat=5)
+    return {
+        "sum_major_ratio_vs_scipy": t_v_major / t_s_major,
+        "sum_minor_ratio_vs_scipy": t_v_minor / t_s_minor,
+        "sum_major_seconds": t_v_major,
+        "sum_minor_seconds": t_v_minor,
+    }
+
+
+@downstream
+def downstream_ibdverse_to_scipy_f32() -> dict[str, float]:
+    """``to_scipy_sparse(dtype=float32)`` with int32 narrowing (cccRISE path)."""
+    vcsr = load_ibdverse_rows(_IBD_200M_ROWS)
+    nv = vcsr.normalized("parafac2")
+
+    s32 = nv.to_scipy_sparse(dtype=np.float32)
+    assert s32.data.dtype == np.float32
+    assert s32.indices.dtype == np.int32
+    assert s32.indptr.dtype == np.int32
+    del s32
+
+    def f64_then_narrow():
+        s = nv.to_scipy_sparse(dtype=np.float64)
+        s.data = s.data.astype(np.float32)
+        s.indices = s.indices.astype(np.int32, copy=False)
+        s.indptr = s.indptr.astype(np.int32, copy=False)
+        return s
+
+    t_f32 = best_time(lambda: nv.to_scipy_sparse(dtype=np.float32), repeat=5)
+    t_f64_cast = best_time(f64_then_narrow, repeat=5)
+    t_raw = best_time(lambda: vcsr.to_scipy(), repeat=5)
+    return {
+        "to_scipy_f32_ratio_vs_f64_cast": t_f32 / t_f64_cast,
+        "to_scipy_f32_ratio_vs_raw": t_f32 / t_raw,
+        "to_scipy_f32_seconds": t_f32,
+    }
+
+
+@downstream
+def downstream_ibdverse_parafac2_contract() -> dict[str, float]:
+    """``slice_norms`` and ``means`` (view construction) on ~200M nnz of IBDverse."""
+    vcsr = load_ibdverse_rows(_IBD_200M_ROWS)
+    nv = vcsr.normalized("parafac2")
+    n_cond = 64
+    cond = np.random.default_rng(0).integers(0, n_cond, size=vcsr.shape[0], dtype=np.int64)
+
+    delta = nv.to_scipy_sparse(dtype=np.float64)
+    means = nv.means
+    counts = np.bincount(cond, minlength=n_cond).astype(np.float64)
+    offset_sq_sum = float(np.sum(means**2))
+
+    def scipy_slice_norms() -> np.ndarray:
+        row_nnz = np.diff(delta.indptr)
+        row_sq = np.bincount(
+            np.repeat(np.arange(delta.shape[0], dtype=np.int64), row_nnz),
+            weights=delta.data * delta.data,
+            minlength=delta.shape[0],
+        )
+        row_cross = delta @ means
+        total_sq = np.bincount(cond, weights=row_sq, minlength=n_cond)
+        total_cross = np.bincount(cond, weights=row_cross, minlength=n_cond)
+        sq = total_sq - 2.0 * total_cross + counts * offset_sq_sum
+        return np.sqrt(np.clip(sq, 0.0, None))
+
+    np.testing.assert_allclose(nv.slice_norms(cond, n_cond), scipy_slice_norms(), rtol=1e-6)
+
+    t_sn = best_time(lambda: nv.slice_norms(cond, n_cond), repeat=5)
+    t_scipy_sn = best_time(scipy_slice_norms, repeat=3)
+    t_init_means = best_time(lambda: vcsr.normalized("parafac2").means, repeat=5)
+    t_raw_to_scipy = best_time(lambda: vcsr.to_scipy(), repeat=5)
+    return {
+        "slice_norms_ratio_vs_scipy": t_sn / t_scipy_sn,
+        "norm_init_means_ratio_vs_to_scipy": t_init_means / t_raw_to_scipy,
+        "slice_norms_seconds": t_sn,
+        "norm_init_means_seconds": t_init_means,
+    }
+
+
+@cuda
+def cuda_ibdverse_row_block_600m() -> dict[str, float]:
+    """GPU row-block ``block @ B`` and ``Bl @ block`` (~600M nnz, 4D-RISE ``StreamedMatrix``)."""
+    import cupy as cp
+    import cupyx.scipy.sparse as cpsp
+
+    vcsr = load_ibdverse_rows(_IBD_600M_ROWS)
+    nv = vcsr.normalized("parafac2")
+    gpu = nv.to_gpu()
+
+    # Build the sorted float32/int32 CSR baseline on host and move once so peak
+    # VRAM stays ~6.1 GB (1.3 GB VCSR + 4.8 GB CSR), fitting easily on a 16 GB 5080.
+    s32 = nv.to_scipy_sparse(dtype=np.float32)
+    s32.sort_indices()
+    csr = cpsp.csr_matrix(s32)
+    del s32
+
+    means = gpu.means
+    rng = np.random.default_rng(0)
+    B = cp.asarray(rng.normal(size=(vcsr.shape[1], _IBD_WIDTH)), dtype=cp.float32)
+    Bl = cp.asarray(rng.normal(size=(_IBD_WIDTH, vcsr.shape[0])), dtype=cp.float32)
+    corr_rmat = Bl.sum(axis=1)[:, None] * (-means)[None, :]
+
+    def via_kernel_mm():
+        return gpu @ B
+
+    def via_csr_mm():
+        return csr @ B + (-means) @ B
+
+    def via_kernel_rmm():
+        return Bl @ gpu
+
+    def via_csr_rmm():
+        return Bl @ csr + corr_rmat
+
+    cp.testing.assert_allclose(via_kernel_mm(), via_csr_mm(), rtol=2e-4, atol=2e-4)
+    cp.testing.assert_allclose(via_kernel_rmm(), via_csr_rmm(), rtol=2e-4, atol=2e-4)
+
+    t_k_mm = best_gpu_time(via_kernel_mm)
+    t_c_mm = best_gpu_time(via_csr_mm)
+    t_k_rmm = best_gpu_time(via_kernel_rmm)
+    t_c_rmm = best_gpu_time(via_csr_rmm)
+    return {
+        "cuda_time_ratio_kernel_over_csr": t_k_mm / t_c_mm,
+        "cuda_rmatmul_ratio_kernel_over_csr": t_k_rmm / t_c_rmm,
+        "cuda_device_bytes_ratio_vs_csr": gpu.nbytes / _csr_device_bytes(csr),
+        "matmul_ms": t_k_mm * 1e3,
+        "rmatmul_ms": t_k_rmm * 1e3,
+    }
+
+
+ALL: dict[str, Callable[[], dict[str, float]]] = {**FAST, **SLOW, **DOWNSTREAM, **CUDA}
