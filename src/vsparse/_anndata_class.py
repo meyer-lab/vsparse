@@ -13,8 +13,14 @@ import scipy.sparse as sp
 
 from vsparse import _compression, _io
 from vsparse._base import VCSCArray, VCSRArray, _VCSBase
-from vsparse._norm_common import DEFAULT_RECIPE, Recipe, _NormCache, resolve_recipe
-from vsparse._vcs_norm import VCSCArrayNormalized, VCSRArrayNormalized
+from vsparse._norm_common import (
+    DEFAULT_RECIPE,
+    Recipe,
+    VCSCArrayNormalized,
+    VCSRArrayNormalized,
+    _NormCache,
+    resolve_recipe,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
