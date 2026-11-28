@@ -26,8 +26,10 @@ from typing import Any
 import numba
 import numpy as np
 
-from vsparse._compression import pread_into
+from vsparse._compression import h5_contiguous_offset, pread_into
 from vsparse._indexutils import smallest_index_dtype
+from vsparse._ivcsc import _compact_selected_groups, _select_groups_meta
+from vsparse._vcs_matmul import _nnz_balanced_bounds
 
 __all__ = [
     "ESCAPE",
@@ -256,22 +258,6 @@ def _encode_chunks(
             out_buf[byte_pos] = np.uint8(bit_buf & np.uint64(0xFF))
 
 
-def _nnz_chunk_bounds(major_ptr: np.ndarray, value_ptr: np.ndarray, n_chunks: int) -> np.ndarray:
-    """Split ``[0, n_major)`` into ``n_chunks`` roughly equal-nnz contiguous slice ranges."""
-    n_major = major_ptr.shape[0] - 1
-    if n_chunks <= 1 or n_major == 0:
-        return np.array([0, n_major], dtype=np.int64)
-    slice_end_nnz = value_ptr[major_ptr[1:]]
-    total = int(slice_end_nnz[-1])
-    if total == 0:
-        return np.linspace(0, n_major, n_chunks + 1).astype(np.int64)
-    targets = np.linspace(0, total, n_chunks + 1).astype(np.int64)
-    bounds = np.searchsorted(slice_end_nnz, targets, side="right").astype(np.int64)
-    bounds[0] = 0
-    bounds[-1] = n_major
-    return bounds
-
-
 def _compute_aligned_bit_offsets(
     slice_bits: np.ndarray, chunk_bounds: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -319,7 +305,7 @@ def pack_indices(
         )
 
     n_chunks = 1 if n_major < _MIN_PARALLEL_MAJOR else max(1, min(numba.get_num_threads(), n_major))
-    chunk_bounds = _nnz_chunk_bounds(major_ptr, value_ptr, n_chunks)
+    chunk_bounds = _nnz_balanced_bounds(major_ptr, value_ptr, n_chunks)
     sorted_indices = np.empty_like(indices)
     hist_per_chunk = np.zeros((n_chunks, N_SYMBOLS), dtype=np.int64)
     _sort_and_histogram(major_ptr, value_ptr, indices, chunk_bounds, sorted_indices, hist_per_chunk)
@@ -450,7 +436,7 @@ def unpack_indices(
     _, _, dec_table = build_tables(code_lengths)
     n_major = major_ptr.shape[0] - 1
     n_chunks = 1 if n_major < _MIN_PARALLEL_MAJOR else max(1, min(numba.get_num_threads(), n_major))
-    chunk_bounds = _nnz_chunk_bounds(major_ptr, value_ptr, n_chunks)
+    chunk_bounds = _nnz_balanced_bounds(major_ptr, value_ptr, n_chunks)
     _decode_chunks(major_ptr, value_ptr, buf, bit_offsets, dec_table, chunk_bounds, out)
     return out
 
@@ -508,22 +494,6 @@ def _coalesce_spans(
     nonempty_local_bits = (b0[nonempty] - span_starts[group_of] * 8) + local_byte_base[group_of] * 8
     local_bit_offsets[nonempty] = nonempty_local_bits
     return span_starts, span_ends, local_bit_offsets
-
-
-def _h5_contiguous_offset(ds: Any) -> int | None:
-    """File byte offset of a plain contiguous, uncompressed, read-only POSIX HDF5 dataset."""
-    try:
-        import h5py
-    except ImportError:
-        return None
-    if not isinstance(ds, h5py.Dataset) or ds.ndim != 1 or ds.chunks is not None:
-        return None
-    if not hasattr(os, "pread") or ds.file.mode != "r" or ds.file.driver != "sec2":
-        return None
-    if ds.id.get_create_plist().get_nfilters() != 0:
-        return None
-    offset = ds.id.get_offset()
-    return None if offset is None else int(offset)
 
 
 _PREAD_CHUNK_BYTES = 1 << 20  # split large coalesced spans into 1 MiB parallel reads
@@ -597,7 +567,7 @@ def read_selected_bytes(
     local_buf = np.empty(total_bytes + PAD_BYTES, dtype=np.uint8)
     local_buf[total_bytes:] = 0
 
-    file_offset = _h5_contiguous_offset(ds)
+    file_offset = h5_contiguous_offset(ds)
     if file_offset is not None:
         _pread_spans(ds.file.filename, file_offset, span_starts, span_ends, local_buf)
     else:
@@ -607,16 +577,6 @@ def read_selected_bytes(
             local_buf[pos : pos + n] = np.asarray(ds[int(s) : int(e)], dtype=np.uint8)
             pos += n
     return local_buf, local_bit_offsets
-
-
-@numba.njit(cache=True, parallel=True)
-def _selected_groups(major_ptr, value_ptr, sel, group_offset, groups, sizes):
-    for i in numba.prange(sel.shape[0]):  # ty: ignore[not-iterable]
-        out_g = group_offset[i]
-        for g in range(major_ptr[sel[i]], major_ptr[sel[i] + 1]):
-            groups[out_g] = g
-            sizes[out_g] = value_ptr[g + 1] - value_ptr[g]
-            out_g += 1
 
 
 @numba.njit(cache=True, parallel=True)
@@ -688,11 +648,7 @@ def unpack_selected(
     sel = np.ascontiguousarray(sel, dtype=np.int64)
     _, _, dec_table = build_tables(code_lengths)
 
-    group_offset = np.zeros(sel.shape[0] + 1, dtype=np.int64)
-    np.cumsum(major_ptr[sel + 1] - major_ptr[sel], out=group_offset[1:])
-    groups = np.empty(int(group_offset[-1]), dtype=np.int64)
-    counts = np.empty(groups.shape[0], dtype=np.int64)
-    _selected_groups(major_ptr, value_ptr, sel, group_offset, groups, counts)
+    group_offset, groups, counts = _select_groups_meta(major_ptr, value_ptr, sel)
 
     filtering = remap is not None
     if remap is None:
@@ -725,11 +681,4 @@ def unpack_selected(
         out_ptr,
         indices,
     )
-    if not filtering:
-        return group_offset, groups, out_ptr, indices
-
-    nonempty = counts > 0
-    nonempty_before = np.zeros(groups.shape[0] + 1, dtype=np.int64)
-    np.cumsum(nonempty, out=nonempty_before[1:])
-    new_value_ptr = np.append(out_ptr[:-1][nonempty], out_ptr[-1])
-    return nonempty_before[group_offset], groups[nonempty], new_value_ptr, indices
+    return _compact_selected_groups(group_offset, groups, counts, out_ptr, indices, filtering)

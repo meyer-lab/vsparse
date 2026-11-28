@@ -392,6 +392,36 @@ def _slice_starts(
     return starts
 
 
+def _select_groups_meta(
+    major_ptr: np.ndarray, value_ptr: np.ndarray, sel: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(group_offset, groups, counts)`` for the selected major slices ``sel``."""
+    group_offset = np.zeros(sel.shape[0] + 1, dtype=np.int64)
+    np.cumsum(major_ptr[sel + 1] - major_ptr[sel], out=group_offset[1:])
+    groups = np.empty(int(group_offset[-1]), dtype=np.int64)
+    counts = np.empty(groups.shape[0], dtype=np.int64)
+    _selected_groups(major_ptr, value_ptr, sel, group_offset, groups, counts)
+    return group_offset, groups, counts
+
+
+def _compact_selected_groups(
+    group_offset: np.ndarray,
+    groups: np.ndarray,
+    counts: np.ndarray,
+    out_ptr: np.ndarray,
+    indices: np.ndarray,
+    filtering: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Drop groups emptied by a minor-axis remap, or return the selection as-is."""
+    if not filtering:
+        return group_offset, groups, out_ptr, indices
+    nonempty = counts > 0
+    nonempty_before = np.zeros(groups.shape[0] + 1, dtype=np.int64)
+    np.cumsum(nonempty, out=nonempty_before[1:])
+    new_value_ptr = np.append(out_ptr[:-1][nonempty], out_ptr[-1])
+    return nonempty_before[group_offset], groups[nonempty], new_value_ptr, indices
+
+
 def unpack_selected(
     major_ptr: np.ndarray,
     value_ptr: np.ndarray,
@@ -426,13 +456,7 @@ def unpack_selected(
     buf = np.ascontiguousarray(packed, dtype=np.uint8)
     sel = np.ascontiguousarray(sel, dtype=np.int64)
 
-    # Every group of the selected slices, in order: group_offset is the
-    # selection's major_ptr before any group is emptied by `remap`.
-    group_offset = np.zeros(sel.shape[0] + 1, dtype=np.int64)
-    np.cumsum(major_ptr[sel + 1] - major_ptr[sel], out=group_offset[1:])
-    groups = np.empty(int(group_offset[-1]), dtype=np.int64)
-    counts = np.empty(groups.shape[0], dtype=np.int64)
-    _selected_groups(major_ptr, value_ptr, sel, group_offset, groups, counts)
+    group_offset, groups, counts = _select_groups_meta(major_ptr, value_ptr, sel)
 
     starts = _slice_starts(major_ptr, value_ptr, buf, sel)
     filtering = remap is not None
@@ -445,11 +469,4 @@ def unpack_selected(
     np.cumsum(counts, out=out_ptr[1:])
     indices = np.empty(int(out_ptr[-1]), dtype=smallest_index_dtype(n_minor))
     _fill_selected(major_ptr, value_ptr, buf, sel, starts, group_offset, remap, out_ptr, indices)
-    if not filtering:
-        return group_offset, groups, out_ptr, indices
-
-    nonempty = counts > 0
-    nonempty_before = np.zeros(groups.shape[0] + 1, dtype=np.int64)
-    np.cumsum(nonempty, out=nonempty_before[1:])
-    new_value_ptr = np.append(out_ptr[:-1][nonempty], out_ptr[-1])
-    return nonempty_before[group_offset], groups[nonempty], new_value_ptr, indices
+    return _compact_selected_groups(group_offset, groups, counts, out_ptr, indices, filtering)
