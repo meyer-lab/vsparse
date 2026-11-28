@@ -17,6 +17,8 @@ matrices, e.g. single-cell RNA-seq counts.
 :maxdepth: 2
 
 usage
+operations
+normalization
 gpu_streaming
 api
 ```
