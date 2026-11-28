@@ -1056,6 +1056,53 @@ class NormalizedViewBase:
         sq = total_sq - 2.0 * total_cross + counts * offset_sq_sum
         return np.sqrt(np.clip(sq, 0.0, None))
 
+    def sum(self, axis: int | None = None) -> np.ndarray | float:
+        """Sum of the normalized matrix along ``axis`` (0=rows, 1=columns), or overall if ``None``."""
+        n_rows, n_cols = self.shape
+        view: Any = self
+        if axis is None:
+            if n_rows == 0 or n_cols == 0:
+                return 0.0
+            if self._format == "csr":
+                return float(np.sum(view @ np.ones(n_cols, dtype=np.float64)))
+            return float(np.sum(np.ones(n_rows, dtype=np.float64) @ view))
+        if axis == 0:
+            return np.asarray(np.ones(n_rows, dtype=np.float64) @ view, dtype=np.float64)
+        if axis == 1:
+            return np.asarray(view @ np.ones(n_cols, dtype=np.float64), dtype=np.float64)
+        raise ValueError(f"axis must be None, 0, or 1, got {axis!r}")
+
+    def mean(self, axis: int | None = None) -> np.ndarray | float:
+        """Mean of the normalized matrix along ``axis`` (0=rows, 1=columns), or overall if ``None``."""
+        n_rows, n_cols = self.shape
+        if axis is None:
+            total = n_rows * n_cols
+            return float(self.sum()) / total if total else float("nan")
+        if axis not in (0, 1):
+            raise ValueError(f"axis must be None, 0, or 1, got {axis!r}")
+        denom = n_rows if axis == 0 else n_cols
+        out_len = n_cols if axis == 0 else n_rows
+        return (
+            np.asarray(self.sum(axis=axis), dtype=np.float64) / denom
+            if denom
+            else np.full(out_len, float("nan"))
+        )
+
+    def as_linear_operator(self) -> Any:
+        """Wrap this normalized view in a :class:`scipy.sparse.linalg.LinearOperator`."""
+        from scipy.sparse.linalg import LinearOperator
+
+        op_cls: Any = LinearOperator
+        view: Any = self
+        return op_cls(
+            shape=self.shape,
+            dtype=np.dtype(np.float64),
+            matvec=lambda x: view @ x,
+            rmatvec=lambda x: x @ view,
+            matmat=lambda X: view @ X,
+            rmatmat=lambda Y: (Y.T @ view).T,
+        )
+
     # -- zero-copy block slicing (#77) & selection (#78) ----------------------
 
     def major_slice(self, start: int, end: int) -> Any:

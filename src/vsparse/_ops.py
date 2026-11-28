@@ -20,6 +20,9 @@ __all__ = [
     "minor_matvec",
     "minor_select_fill",
     "minor_sums",
+    "sampled_dot_csr",
+    "sampled_dot_vcs_major_is_col",
+    "sampled_dot_vcs_major_is_row",
 ]
 
 # Thread-local accumulators for the minor-axis scatters below cost
@@ -449,3 +452,72 @@ def combined_select_counts(major_ptr, value_ptr, indices, idx, slot_offsets, fan
         major_ptr, value_ptr, indices, idx, slot_offsets, fanout, slot_ids, counts
     )
     return slot_ids, counts
+
+
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_vcs_major_is_row(
+    major_ptr: np.ndarray,
+    value_ptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a VCSR array."""
+    n_rows = major_ptr.shape[0] - 1
+    k = u.shape[1]
+    for i in numba.prange(n_rows):  # ty: ignore[not-iterable]
+        start = value_ptr[major_ptr[i]]
+        end = value_ptr[major_ptr[i + 1]]
+        for p in range(start, end):
+            j = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out
+
+
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_vcs_major_is_col(
+    major_ptr: np.ndarray,
+    value_ptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a VCSC array."""
+    n_cols = major_ptr.shape[0] - 1
+    k = u.shape[1]
+    for j in numba.prange(n_cols):  # ty: ignore[not-iterable]
+        start = value_ptr[major_ptr[j]]
+        end = value_ptr[major_ptr[j + 1]]
+        for p in range(start, end):
+            i = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out
+
+
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_csr(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a CSR matrix."""
+    n_rows = indptr.shape[0] - 1
+    k = u.shape[1]
+    for i in numba.prange(n_rows):  # ty: ignore[not-iterable]
+        for p in range(indptr[i], indptr[i + 1]):
+            j = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out

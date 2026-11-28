@@ -933,6 +933,151 @@ class CudaNormalizedView:
         out += B2.sum(axis=1)[:, None] * (-self.means)[None, :]
         return out[0, :] if squeeze else out
 
+    # -- reductions & LinearOperator -----------------------------------------
+
+    def sum(self, axis: int | None = None) -> Any:
+        """Sum of the normalized matrix along ``axis`` (0=rows, 1=columns), or overall if ``None``."""
+        cp = _require_cupy()
+        n_rows, n_cols = self.shape
+        if axis is None:
+            if n_rows == 0 or n_cols == 0:
+                return 0.0
+            if self._format == "csr":
+                return float(cp.sum(self @ cp.ones(n_cols, dtype=DEVICE_DTYPE), dtype=cp.float64))
+            return float(cp.sum(cp.ones(n_rows, dtype=DEVICE_DTYPE) @ self, dtype=cp.float64))
+        if axis == 0:
+            return cp.ones(n_rows, dtype=DEVICE_DTYPE) @ self
+        if axis == 1:
+            return self @ cp.ones(n_cols, dtype=DEVICE_DTYPE)
+        raise ValueError(f"axis must be None, 0, or 1, got {axis!r}")
+
+    def mean(self, axis: int | None = None) -> Any:
+        """Mean of the normalized matrix along ``axis`` (0=rows, 1=columns), or overall if ``None``."""
+        cp = _require_cupy()
+        n_rows, n_cols = self.shape
+        if axis is None:
+            total = n_rows * n_cols
+            return float(self.sum()) / total if total else float("nan")
+        if axis not in (0, 1):
+            raise ValueError(f"axis must be None, 0, or 1, got {axis!r}")
+        denom = n_rows if axis == 0 else n_cols
+        out_len = n_cols if axis == 0 else n_rows
+        return (
+            self.sum(axis=axis) / denom
+            if denom
+            else cp.full(out_len, float("nan"), dtype=DEVICE_DTYPE)
+        )
+
+    def norm_sq(self) -> float:
+        """Squared Frobenius norm of the full normalized matrix, computed on GPU in float64."""
+        cp = _require_cupy()
+        n_rows, n_cols = self.shape
+        n_major = n_rows if self._format == "csr" else n_cols
+        if n_rows == 0 or n_cols == 0:
+            return 0.0
+        means = self.means
+        out_sq = cp.zeros(n_major, dtype=cp.float64)
+        out_cross = cp.zeros(n_major, dtype=cp.float64)
+        mod = _norm_sq_module(self.indices.dtype, self.major_ptr.dtype)
+        fn = mod.get_function("norm_sq_csr" if self._format == "csr" else "norm_sq_csc")
+        fn(
+            _grid(n_major),
+            (_WARP, _WARPS_PER_BLOCK),
+            (
+                self.major_ptr,
+                self.values,
+                self.value_ptr,
+                self.indices,
+                self.row_scale,
+                self.gene_scale,
+                self.col_post_scale,
+                means,
+                np.int32(self.recipe.g_code),
+                out_sq,
+                out_cross,
+                np.int64(n_major),
+            ),
+        )
+        means64 = means.astype(cp.float64)
+        offset_sq_sum = float(cp.sum(means64 * means64))
+        total_sq = float(cp.sum(out_sq))
+        total_cross = float(cp.sum(out_cross))
+        return float(total_sq - 2.0 * total_cross + n_rows * offset_sq_sum)
+
+    def slice_norms(self, condition_idxs: Any, n_cond: int) -> Any:
+        """Per-condition Frobenius norm of the normalized matrix's rows, computed on GPU."""
+        cp = _require_cupy()
+        n_rows, n_cols = self.shape
+        cond_dev = cp.asarray(condition_idxs, dtype=cp.int32)
+        means = self.means
+        means64 = means.astype(cp.float64)
+        offset_sq_sum = float(cp.sum(means64 * means64))
+        counts = cp.bincount(cond_dev, minlength=n_cond).astype(cp.float64)
+        if self._format == "csr":
+            out_sq = cp.zeros(n_rows, dtype=cp.float64)
+            out_cross = cp.zeros(n_rows, dtype=cp.float64)
+            mod = _norm_sq_module(self.indices.dtype, self.major_ptr.dtype)
+            mod.get_function("norm_sq_csr")(
+                _grid(n_rows),
+                (_WARP, _WARPS_PER_BLOCK),
+                (
+                    self.major_ptr,
+                    self.values,
+                    self.value_ptr,
+                    self.indices,
+                    self.row_scale,
+                    self.gene_scale,
+                    self.col_post_scale,
+                    means,
+                    np.int32(self.recipe.g_code),
+                    out_sq,
+                    out_cross,
+                    np.int64(n_rows),
+                ),
+            )
+            total_sq = cp.bincount(cond_dev, weights=out_sq, minlength=n_cond)
+            total_cross = cp.bincount(cond_dev, weights=out_cross, minlength=n_cond)
+        else:
+            total_sq = cp.zeros(n_cond, dtype=cp.float64)
+            total_cross = cp.zeros(n_cond, dtype=cp.float64)
+            mod = _norm_sq_module(self.indices.dtype, self.major_ptr.dtype)
+            mod.get_function("slice_norms_csc")(
+                _grid(n_cols),
+                (_WARP, _WARPS_PER_BLOCK),
+                (
+                    self.major_ptr,
+                    self.values,
+                    self.value_ptr,
+                    self.indices,
+                    self.row_scale,
+                    self.gene_scale,
+                    self.col_post_scale,
+                    means,
+                    np.int32(self.recipe.g_code),
+                    cond_dev,
+                    total_sq,
+                    total_cross,
+                    np.int64(n_cols),
+                ),
+            )
+        sq = total_sq - 2.0 * total_cross + counts * offset_sq_sum
+        return cp.sqrt(cp.clip(sq, 0.0, None))
+
+    def as_linear_operator(self) -> Any:
+        """Wrap this GPU view in a NumPy-facing :class:`scipy.sparse.linalg.LinearOperator`."""
+        cp = _require_cupy()
+        from scipy.sparse.linalg import LinearOperator
+
+        op_cls: Any = LinearOperator
+        return op_cls(
+            shape=self.shape,
+            dtype=np.dtype(np.float64),
+            matvec=lambda x: cp.asnumpy(self @ x).astype(np.float64, copy=False),
+            rmatvec=lambda x: cp.asnumpy(x @ self).astype(np.float64, copy=False),
+            matmat=lambda X: cp.asnumpy(self @ X).astype(np.float64, copy=False),
+            rmatmat=lambda Y: cp.asnumpy(np.asarray(Y).T @ self).T.astype(np.float64, copy=False),
+        )
+
     # -- the expanded alternative ---------------------------------------------
 
     def to_cupy_sparse(self, format: str | None = None, *, sort_indices: bool = True) -> Any:
@@ -1041,3 +1186,281 @@ def to_gpu(view: NormalizedViewBase) -> CudaNormalizedView:
     nondeterministic in the last bits.
     """
     return CudaNormalizedView(view)
+
+
+# -- GPU norm_sq / slice_norms kernels ---------------------------------------
+
+_NORM_SQ_SRC = r"""
+__device__ __forceinline__ float apply_g_norm(const float x, const int g_code) {
+    if (g_code == 1) return log1pf(x);
+    if (g_code == 2) return log10f(1.0f + 1000.0f * x);
+    if (g_code == 3) return x > 0.0f ? sqrtf(x) : 0.0f;
+    return x;
+}
+
+__device__ __forceinline__ double warp_sum_double(double v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+extern "C" __global__ void norm_sq_csr(
+    const ptr_t* __restrict__ major_ptr,
+    const float* __restrict__ values,
+    const ptr_t* __restrict__ value_ptr,
+    const idx_t* __restrict__ indices,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ gene_scale,
+    const float* __restrict__ col_post_scale,
+    const float* __restrict__ means,
+    const int g_code,
+    double* __restrict__ out_sq,
+    double* __restrict__ out_cross,
+    const long long n_major
+) {
+    const int lane = threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.y;
+    for (long long i = (long long)blockIdx.x * blockDim.y + threadIdx.y; i < n_major; i += stride) {
+        const float rs = row_scale[i];
+        double sq = 0.0;
+        double cross = 0.0;
+        const ptr_t u_start = major_ptr[i];
+        const ptr_t u_end = major_ptr[i + 1];
+        for (ptr_t u = u_start; u < u_end; ++u) {
+            const float v = values[u];
+            const ptr_t k_start = value_ptr[u];
+            const ptr_t k_end = value_ptr[u + 1];
+            for (ptr_t k = k_start + lane; k < k_end; k += 32) {
+                const unsigned int col = (unsigned int)indices[k];
+                const float gs = gene_scale[col];
+                if (gs > 0.0f) {
+                    const double d = (double)(col_post_scale[col] * apply_g_norm(v / rs / gs, g_code));
+                    sq += d * d;
+                    cross += d * (double)means[col];
+                }
+            }
+        }
+        sq = warp_sum_double(sq);
+        cross = warp_sum_double(cross);
+        if (lane == 0) {
+            out_sq[i] = sq;
+            out_cross[i] = cross;
+        }
+    }
+}
+
+extern "C" __global__ void norm_sq_csc(
+    const ptr_t* __restrict__ major_ptr,
+    const float* __restrict__ values,
+    const ptr_t* __restrict__ value_ptr,
+    const idx_t* __restrict__ indices,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ gene_scale,
+    const float* __restrict__ col_post_scale,
+    const float* __restrict__ means,
+    const int g_code,
+    double* __restrict__ out_sq,
+    double* __restrict__ out_cross,
+    const long long n_major
+) {
+    const int lane = threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.y;
+    for (long long j = (long long)blockIdx.x * blockDim.y + threadIdx.y; j < n_major; j += stride) {
+        const float gs = gene_scale[j];
+        double sq = 0.0;
+        double cross = 0.0;
+        if (gs > 0.0f) {
+            const float s = col_post_scale[j];
+            const double mu = (double)means[j];
+            const ptr_t u_start = major_ptr[j];
+            const ptr_t u_end = major_ptr[j + 1];
+            for (ptr_t u = u_start; u < u_end; ++u) {
+                const float v = values[u];
+                const ptr_t k_start = value_ptr[u];
+                const ptr_t k_end = value_ptr[u + 1];
+                for (ptr_t k = k_start + lane; k < k_end; k += 32) {
+                    const unsigned int row = (unsigned int)indices[k];
+                    const double d = (double)(s * apply_g_norm(v / row_scale[row] / gs, g_code));
+                    sq += d * d;
+                    cross += d * mu;
+                }
+            }
+        }
+        sq = warp_sum_double(sq);
+        cross = warp_sum_double(cross);
+        if (lane == 0) {
+            out_sq[j] = sq;
+            out_cross[j] = cross;
+        }
+    }
+}
+
+extern "C" __global__ void slice_norms_csc(
+    const ptr_t* __restrict__ major_ptr,
+    const float* __restrict__ values,
+    const ptr_t* __restrict__ value_ptr,
+    const idx_t* __restrict__ indices,
+    const float* __restrict__ row_scale,
+    const float* __restrict__ gene_scale,
+    const float* __restrict__ col_post_scale,
+    const float* __restrict__ means,
+    const int g_code,
+    const int* __restrict__ cond_idxs,
+    double* __restrict__ cond_sq,
+    double* __restrict__ cond_cross,
+    const long long n_major
+) {
+    const int lane = threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.y;
+    for (long long j = (long long)blockIdx.x * blockDim.y + threadIdx.y; j < n_major; j += stride) {
+        const float gs = gene_scale[j];
+        if (gs <= 0.0f) continue;
+        const float s = col_post_scale[j];
+        const double mu = (double)means[j];
+        const ptr_t u_start = major_ptr[j];
+        const ptr_t u_end = major_ptr[j + 1];
+        for (ptr_t u = u_start; u < u_end; ++u) {
+            const float v = values[u];
+            const ptr_t k_start = value_ptr[u];
+            const ptr_t k_end = value_ptr[u + 1];
+            for (ptr_t k = k_start + lane; k < k_end; k += 32) {
+                const unsigned int row = (unsigned int)indices[k];
+                const int c = cond_idxs[row];
+                const double d = (double)(s * apply_g_norm(v / row_scale[row] / gs, g_code));
+                atomicAdd(&cond_sq[c], d * d);
+                atomicAdd(&cond_cross[c], d * mu);
+            }
+        }
+    }
+}
+"""
+
+_NORM_SQ_MODULES: dict[tuple[np.dtype, np.dtype], Any] = {}
+
+
+def _norm_sq_module(idx_dtype: np.dtype, ptr_dtype: np.dtype) -> Any:
+    key = (np.dtype(idx_dtype), np.dtype(ptr_dtype))
+    mod = _NORM_SQ_MODULES.get(key)
+    if mod is None:
+        cp = _require_cupy()
+        idx_t = "unsigned short" if key[0] == np.uint16 else "unsigned int"
+        ptr_t = "int" if key[1] == np.int32 else "long long"
+        src = f"typedef {idx_t} idx_t;\ntypedef {ptr_t} ptr_t;\n" + _NORM_SQ_SRC
+        mod = cp.RawModule(code=src, options=("--use_fast_math",))
+        _NORM_SQ_MODULES[key] = mod
+    return mod
+
+
+# -- GPU sampled_dot (SDDMM) kernels -----------------------------------------
+
+_SAMPLED_DOT_SRC = r"""
+extern "C" __global__ void sampled_dot_csr_kernel(
+    const ptr_t* __restrict__ indptr,
+    const idx_t* __restrict__ indices,
+    const val_t* __restrict__ u,
+    const val_t* __restrict__ v,
+    val_t* __restrict__ out,
+    const long long n_major,
+    const int k,
+    const int major_is_row
+) {
+    const int lane = threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.y;
+    for (long long m = (long long)blockIdx.x * blockDim.y + threadIdx.y; m < n_major; m += stride) {
+        const ptr_t start = indptr[m];
+        const ptr_t end = indptr[m + 1];
+        for (ptr_t p = start + lane; p < end; p += 32) {
+            const long long minor = (long long)indices[p];
+            const val_t* u_row = major_is_row ? (u + m * k) : (u + minor * k);
+            const val_t* v_row = major_is_row ? (v + minor * k) : (v + m * k);
+            val_t acc = (val_t)0;
+            for (int r = 0; r < k; ++r) {
+                acc += u_row[r] * v_row[r];
+            }
+            out[p] = acc;
+        }
+    }
+}
+"""
+
+_SAMPLED_DOT_MODULES: dict[tuple[np.dtype, np.dtype, np.dtype], Any] = {}
+
+
+def _c_int_type(dt: np.dtype) -> str:
+    dt = np.dtype(dt)
+    if dt == np.uint16:
+        return "unsigned short"
+    if dt == np.uint32:
+        return "unsigned int"
+    if dt == np.int32:
+        return "int"
+    return "long long"
+
+
+def _sampled_dot_module(val_dtype: np.dtype, idx_dtype: np.dtype, ptr_dtype: np.dtype) -> Any:
+    key = (np.dtype(val_dtype), np.dtype(idx_dtype), np.dtype(ptr_dtype))
+    mod = _SAMPLED_DOT_MODULES.get(key)
+    if mod is None:
+        cp = _require_cupy()
+        val_t = "float" if key[0] == np.float32 else "double"
+        src = (
+            f"typedef {val_t} val_t;\n"
+            f"typedef {_c_int_type(key[1])} idx_t;\n"
+            f"typedef {_c_int_type(key[2])} ptr_t;\n" + _SAMPLED_DOT_SRC
+        )
+        mod = cp.RawModule(code=src)
+        _SAMPLED_DOT_MODULES[key] = mod
+    return mod
+
+
+def _run_cuda_sampled_dot(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    major_is_row: bool,
+) -> np.ndarray:
+    cp = _require_cupy()
+    nnz = int(indices.shape[0])
+    n_major = int(indptr.shape[0]) - 1
+    k = int(u.shape[1])
+    ptr_dt = _pointer_dtype(nnz)
+    indptr_dev = cp.asarray(indptr, dtype=ptr_dt)
+    idx_dt = np.dtype(indices.dtype)
+    if idx_dt not in (np.uint16, np.uint32, np.int32, np.int64):
+        idx_dt = np.dtype(np.int32 if indices.max() < 2**31 else np.int64)
+    indices_dev = cp.asarray(indices, dtype=idx_dt)
+    u_dev = cp.asarray(u)
+    v_dev = cp.asarray(v)
+    out_dev = cp.empty(nnz, dtype=u_dev.dtype)
+    fn = _sampled_dot_module(u_dev.dtype, indices_dev.dtype, indptr_dev.dtype).get_function(
+        "sampled_dot_csr_kernel"
+    )
+    fn(
+        _grid(n_major),
+        (_WARP, _WARPS_PER_BLOCK),
+        (
+            indptr_dev,
+            indices_dev,
+            u_dev,
+            v_dev,
+            out_dev,
+            np.int64(n_major),
+            np.int32(k),
+            np.int32(1 if major_is_row else 0),
+        ),
+    )
+    return cp.asnumpy(out_dev)
+
+
+def cuda_sampled_dot_vcs(arr: Any, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """CUDA SDDMM ``u[i] @ v[j]`` for a :class:`VCSRArray` or :class:`VCSCArray`."""
+    indptr = arr.value_ptr[arr.major_ptr]
+    return _run_cuda_sampled_dot(indptr, arr.indices, u, v, major_is_row=(arr._format == "csr"))
+
+
+def cuda_sampled_dot_csr(x_csr: Any, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """CUDA SDDMM ``u[i] @ v[j]`` for a SciPy CSR matrix/array."""
+    return _run_cuda_sampled_dot(x_csr.indptr, x_csr.indices, u, v, major_is_row=True)
