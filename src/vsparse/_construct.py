@@ -32,23 +32,20 @@ from vsparse._indexutils import smallest_index_dtype
 __all__ = ["compress", "decompress", "transpose_major"]
 
 
-@numba.njit(cache=True)
-def _compress(major_ptr_in, minor_indices, data, n_major):
+@numba.njit(cache=True, parallel=True)
+def _compress_sort_and_count(major_ptr_in, minor_indices, data, n_major):
+    """Pass 1: stable-sort each major slice by value, write ``out_indices``, count unique groups."""
     nnz = minor_indices.shape[0]
     out_indices = np.empty(nnz, dtype=minor_indices.dtype)
-    out_values = np.empty(nnz, dtype=data.dtype)
-    out_value_ptr = np.empty(nnz + 1, dtype=np.int64)
-    out_major_ptr = np.empty(n_major + 1, dtype=np.int64)
+    sorted_vals = np.empty(nnz, dtype=data.dtype)
+    slice_n_unique = np.empty(n_major, dtype=np.int64)
+    base = major_ptr_in[0]
 
-    value_count = 0
-    pos = 0
-    out_major_ptr[0] = 0
-
-    for j in range(n_major):
+    for j in numba.prange(n_major):  # ty: ignore[not-iterable]
         start, end = major_ptr_in[j], major_ptr_in[j + 1]
         seg_len = end - start
         if seg_len == 0:
-            out_major_ptr[j + 1] = value_count
+            slice_n_unique[j] = 0
             continue
 
         seg_vals = data[start:end]
@@ -56,42 +53,79 @@ def _compress(major_ptr_in, minor_indices, data, n_major):
         # Stable, so each value group keeps its minor indices in input order
         # (sorted, for canonical scipy input) -- see vsparse._stats.
         order = np.argsort(seg_vals, kind="mergesort")
-        sorted_vals = seg_vals[order]
-        sorted_minor = seg_minor[order]
+        pos = start - base
+        s_vals = seg_vals[order]
+        sorted_vals[pos : pos + seg_len] = s_vals
+        out_indices[pos : pos + seg_len] = seg_minor[order]
 
-        out_indices[pos : pos + seg_len] = sorted_minor
-
-        out_values[value_count] = sorted_vals[0]
-        out_value_ptr[value_count] = pos
+        n_uniq = 1
         for k in range(1, seg_len):
-            if sorted_vals[k] != sorted_vals[k - 1]:
-                value_count += 1
-                out_values[value_count] = sorted_vals[k]
-                out_value_ptr[value_count] = pos + k
-        value_count += 1
-        pos += seg_len
-        out_major_ptr[j + 1] = value_count
+            if s_vals[k] != s_vals[k - 1]:
+                n_uniq += 1
+        slice_n_unique[j] = n_uniq
 
-    out_value_ptr[value_count] = pos
-    return (
-        out_major_ptr,
-        out_values[:value_count].copy(),
-        out_value_ptr[: value_count + 1].copy(),
-        out_indices,
+    return out_indices, sorted_vals, slice_n_unique
+
+
+@numba.njit(cache=True, parallel=True)
+def _compress_fill_groups(major_ptr_in, sorted_vals, out_major_ptr, n_major, total_unique):
+    """Pass 2: write unique ``values`` and ``value_ptr`` into each slice's disjoint output range."""
+    out_values = np.empty(total_unique, dtype=sorted_vals.dtype)
+    out_value_ptr = np.empty(total_unique + 1, dtype=np.int64)
+    base = major_ptr_in[0]
+
+    for j in numba.prange(n_major):  # ty: ignore[not-iterable]
+        start, end = major_ptr_in[j], major_ptr_in[j + 1]
+        seg_len = end - start
+        if seg_len == 0:
+            continue
+        pos = start - base
+        u = out_major_ptr[j]
+        out_values[u] = sorted_vals[pos]
+        out_value_ptr[u] = pos
+        for k in range(1, seg_len):
+            if sorted_vals[pos + k] != sorted_vals[pos + k - 1]:
+                u += 1
+                out_values[u] = sorted_vals[pos + k]
+                out_value_ptr[u] = pos + k
+
+    out_value_ptr[total_unique] = sorted_vals.shape[0]
+    return out_values, out_value_ptr
+
+
+def _compress(major_ptr_in, minor_indices, data, n_major):
+    if n_major == 0 or minor_indices.shape[0] == 0:
+        return (
+            np.zeros(n_major + 1, dtype=np.int64),
+            np.empty(0, dtype=data.dtype),
+            np.zeros(1, dtype=np.int64),
+            np.empty(0, dtype=minor_indices.dtype),
+        )
+    out_indices, sorted_vals, slice_n_unique = _compress_sort_and_count(
+        major_ptr_in, minor_indices, data, n_major
     )
+    out_major_ptr = np.zeros(n_major + 1, dtype=np.int64)
+    np.cumsum(slice_n_unique, out=out_major_ptr[1:])
+    total_unique = int(out_major_ptr[-1])
+    out_values, out_value_ptr = _compress_fill_groups(
+        major_ptr_in, sorted_vals, out_major_ptr, n_major, total_unique
+    )
+    return out_major_ptr, out_values, out_value_ptr, out_indices
 
 
-@numba.njit(cache=True)
+@numba.njit(cache=True, parallel=True)
 def _decompress(major_ptr, values, value_ptr, indices, n_major, nnz):
     out_indices = np.empty(nnz, dtype=indices.dtype)
     out_data = np.empty(nnz, dtype=values.dtype)
     out_major_ptr = np.empty(n_major + 1, dtype=np.int64)
+    base = value_ptr[major_ptr[0]]
+    for j in range(n_major + 1):
+        out_major_ptr[j] = value_ptr[major_ptr[j]] - base
 
-    pos = 0
-    out_major_ptr[0] = 0
-    for j in range(n_major):
+    for j in numba.prange(n_major):  # ty: ignore[not-iterable]
         u_start, u_end = major_ptr[j], major_ptr[j + 1]
-        col_start = pos
+        col_start = out_major_ptr[j]
+        pos = col_start
         for u in range(u_start, u_end):
             v = values[u]
             i_start, i_end = value_ptr[u], value_ptr[u + 1]
@@ -99,10 +133,10 @@ def _decompress(major_ptr, values, value_ptr, indices, n_major, nnz):
             out_indices[pos : pos + cnt] = indices[i_start:i_end]
             out_data[pos : pos + cnt] = v
             pos += cnt
-        order = np.argsort(out_indices[col_start:pos])
-        out_indices[col_start:pos] = out_indices[col_start:pos][order]
-        out_data[col_start:pos] = out_data[col_start:pos][order]
-        out_major_ptr[j + 1] = pos
+        if pos > col_start + 1:
+            order = np.argsort(out_indices[col_start:pos])
+            out_indices[col_start:pos] = out_indices[col_start:pos][order]
+            out_data[col_start:pos] = out_data[col_start:pos][order]
 
     return out_major_ptr, out_indices, out_data
 
