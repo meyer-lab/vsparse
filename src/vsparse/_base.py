@@ -19,6 +19,7 @@ import scipy.sparse as sp
 
 from vsparse import _construct, _ops, _stats
 from vsparse._indexutils import is_full_slice as _is_full_slice
+from vsparse._indexutils import nnz_blocks as _nnz_blocks
 from vsparse._indexutils import normalize_major_idx as _normalize_major_idx
 from vsparse._indexutils import smallest_index_dtype as _smallest_index_dtype
 from vsparse._norm_common import DEFAULT_RECIPE as _DEFAULT_RECIPE
@@ -259,8 +260,11 @@ class _VCSBase:
             :data:`~vsparse._norm_common.NORM_CACHE_MAXSIZE` recipes, and holds
             each view weakly -- see :class:`~vsparse._norm_common._NormCache`.
         """
-        from vsparse._norm_common import resolve_recipe
-        from vsparse._vcs_norm import VCSCArrayNormalized, VCSRArrayNormalized
+        from vsparse._norm_common import (
+            VCSCArrayNormalized,
+            VCSRArrayNormalized,
+            resolve_recipe,
+        )
 
         recipe = resolve_recipe(view)
         cache = self._norm_cache
@@ -354,6 +358,27 @@ class _VCSBase:
             raise ValueError(f"axis must be None, 0, or 1, got {axis!r}")
         denom = self.shape[0] if axis == 0 else self.shape[1]
         return self.sum(axis=axis) / denom if denom else np.full(0, float("nan"))
+
+    def sampled_dot(self, u: Any, v: Any, *, gpu: bool = False) -> np.ndarray:
+        """Sampled dense-dense dot product ``u[i] @ v[j]`` at every stored nonzero.
+
+        Returns a 1-D array of length :attr:`nnz` aligned with :attr:`indices`.
+        """
+        return sampled_dot(self, u, v, gpu=gpu)
+
+    def as_linear_operator(self) -> Any:
+        """Wrap this array in a :class:`scipy.sparse.linalg.LinearOperator`."""
+        from scipy.sparse.linalg import LinearOperator
+
+        op_cls: Any = LinearOperator
+        return op_cls(
+            shape=self.shape,
+            dtype=np.dtype(self.dtype),
+            matvec=lambda x: self @ x,
+            rmatvec=lambda x: x @ self,
+            matmat=lambda X: self @ X,
+            rmatmat=lambda Y: (Y.T @ self).T,
+        )
 
     # -- grouped (per-condition) reductions ---------------------------------
 
@@ -688,22 +713,7 @@ class _VCSBase:
         If a single major slice exceeds ``max_nnz`` nonzeros, it is placed in
         its own single-slice block ``(i, i + 1)``.
         """
-        if max_nnz <= 0:
-            raise ValueError(f"max_nnz must be positive, got {max_nnz}")
-        n_major = self.n_major
-        if n_major == 0:
-            return []
-        slice_nnz = self.value_ptr[self.major_ptr]
-        blocks: list[tuple[int, int]] = []
-        pos = 0
-        while pos < n_major:
-            target = int(slice_nnz[pos]) + max_nnz
-            nxt = int(np.searchsorted(slice_nnz, target, side="right") - 1)
-            if nxt <= pos:
-                nxt = pos + 1
-            blocks.append((pos, nxt))
-            pos = nxt
-        return blocks
+        return _nnz_blocks(self.major_ptr, self.value_ptr, max_nnz)
 
     # -- indexing (#78) -------------------------------------------------------
 
@@ -772,7 +782,7 @@ class _VCSBase:
         new_value_ptr = np.zeros(kept_slots.shape[0] + 1, dtype=np.int64)
         np.cumsum(slot_counts[nonempty], out=new_value_ptr[1:])
         new_indices = np.empty(int(new_value_ptr[-1]), dtype=self.indices.dtype)
-        _ops.combined_select_fill(
+        _ops.minor_select_fill(
             self.value_ptr,
             self.indices,
             offsets,
@@ -803,58 +813,11 @@ class _VCSBase:
             return self.copy()
         if full_minor:
             return self._select_major(major_key)
-        if full_major:
-            return self._select_minor(minor_key)
         return self._select_both(major_key, minor_key)
 
     def _select_minor(self, key: Any) -> _VCSBase:
-        """Select along the minor axis (rows for VCSC, columns for VCSR).
-
-        A key may name the same index more than once, so this is a fan-out
-        rather than a remap and one stored element can appear in several
-        output positions.
-        """
-        idx = _normalize_major_idx(key, self.n_minor)
-        n_minor_new = idx.shape[0]
-
-        # Output positions grouped by the original index they came from.
-        fanout = np.bincount(idx, minlength=self.n_minor)
-        offsets = np.zeros(self.n_minor + 1, dtype=np.int64)
-        np.cumsum(fanout, out=offsets[1:])
-        positions = np.argsort(idx, kind="stable").astype(np.int64, copy=False)
-
-        slot_counts = _ops.minor_select_counts(self.value_ptr, self.indices, fanout)
-        kept_slots = np.flatnonzero(slot_counts)
-
-        new_values = self.values[kept_slots]
-        new_value_ptr = np.zeros(kept_slots.shape[0] + 1, dtype=np.int64)
-        np.cumsum(slot_counts[kept_slots], out=new_value_ptr[1:])
-
-        # Keep the parent's index dtype, as every other structural op does.
-        new_indices = np.empty(int(new_value_ptr[-1]), dtype=self.indices.dtype)
-        _ops.minor_select_fill(
-            self.value_ptr,
-            self.indices,
-            offsets,
-            positions,
-            kept_slots,
-            new_value_ptr,
-            new_indices,
-        )
-
-        # Slots keep their original order, so each major slice owns a
-        # contiguous run of them.
-        major_of_slot = np.searchsorted(self.major_ptr, kept_slots, side="right") - 1
-        major_counts = np.bincount(major_of_slot, minlength=self.n_major)
-        new_major_ptr = np.zeros(self.n_major + 1, dtype=np.int64)
-        np.cumsum(major_counts, out=new_major_ptr[1:])
-
-        new_shape = (
-            (n_minor_new, self.n_major) if self._format == "csc" else (self.n_major, n_minor_new)
-        )
-        return type(self)._from_validated(
-            new_shape, new_major_ptr, new_values, new_value_ptr, new_indices
-        )
+        """Select along the minor axis (rows for VCSC, columns for VCSR)."""
+        return self._select_both(slice(None), key)
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
@@ -884,3 +847,62 @@ class VCSRArray(_VCSBase):
 
     __slots__ = ()
     _format = "csr"
+
+
+def sampled_dot(x: Any, u: Any, v: Any, *, gpu: bool = False) -> np.ndarray:
+    """Sampled dense-dense dot product ``u[i] @ v[j]`` at every stored nonzero of ``x``.
+
+    Supports :class:`VCSRArray`, :class:`VCSCArray`, and SciPy sparse arrays/matrices.
+    Returns a 1-D NumPy array of length ``x.nnz`` aligned with ``x.indices``
+    (for SciPy CSR, aligned with ``x.data``). Pass ``gpu=True`` to run on CUDA
+    via CuPy without allocating an ``(nnz, k)`` temporary.
+    """
+    u_arr = np.ascontiguousarray(u)
+    v_arr = np.ascontiguousarray(v)
+    if u_arr.ndim != 2 or v_arr.ndim != 2:
+        raise ValueError(f"u and v must be 2-D, got shapes {u_arr.shape} and {v_arr.shape}")
+    if u_arr.shape[0] != x.shape[0] or v_arr.shape[0] != x.shape[1]:
+        raise ValueError(
+            f"Factor shapes {u_arr.shape} and {v_arr.shape} do not match matrix shape {x.shape}"
+        )
+    if u_arr.shape[1] != v_arr.shape[1]:
+        raise ValueError(
+            f"Inner dimensions of u ({u_arr.shape[1]}) and v ({v_arr.shape[1]}) must match"
+        )
+
+    out_dtype = np.result_type(u_arr.dtype, v_arr.dtype)
+    if not np.issubdtype(out_dtype, np.floating):
+        out_dtype = np.dtype(np.float64)
+    u_arr = np.ascontiguousarray(u_arr, dtype=out_dtype)
+    v_arr = np.ascontiguousarray(v_arr, dtype=out_dtype)
+
+    if isinstance(x, _VCSBase):
+        if x.nnz == 0:
+            return np.empty(0, dtype=out_dtype)
+        if gpu:
+            from vsparse._cuda import cuda_sampled_dot_vcs
+
+            return cuda_sampled_dot_vcs(x, u_arr, v_arr)
+        out = np.empty(x.nnz, dtype=out_dtype)
+        if x._format == "csr":
+            return _ops.sampled_dot_vcs_major_is_row(
+                x.major_ptr, x.value_ptr, x.indices, u_arr, v_arr, out
+            )
+        return _ops.sampled_dot_vcs_major_is_col(
+            x.major_ptr, x.value_ptr, x.indices, u_arr, v_arr, out
+        )
+
+    if sp.issparse(x):
+        x_csr = x if x.format == "csr" else x.tocsr()
+        if x_csr.nnz == 0:
+            return np.empty(0, dtype=out_dtype)
+        if gpu:
+            from vsparse._cuda import cuda_sampled_dot_csr
+
+            return cuda_sampled_dot_csr(x_csr, u_arr, v_arr)
+        out = np.empty(x_csr.nnz, dtype=out_dtype)
+        return _ops.sampled_dot_csr(x_csr.indptr, x_csr.indices, u_arr, v_arr, out)
+
+    raise TypeError(
+        f"sampled_dot expects a VCSRArray, VCSCArray, or SciPy sparse matrix, got {type(x)}"
+    )

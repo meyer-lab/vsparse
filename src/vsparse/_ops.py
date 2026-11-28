@@ -10,7 +10,6 @@ import numpy as np
 __all__ = [
     "accumulator_threads",
     "combined_select_counts",
-    "combined_select_fill",
     "indices_in_bounds",
     "major_matmat",
     "major_matvec",
@@ -19,9 +18,11 @@ __all__ = [
     "minor_extrema",
     "minor_matmat",
     "minor_matvec",
-    "minor_select_counts",
     "minor_select_fill",
     "minor_sums",
+    "sampled_dot_csr",
+    "sampled_dot_vcs_major_is_col",
+    "sampled_dot_vcs_major_is_row",
 ]
 
 # Thread-local accumulators for the minor-axis scatters below cost
@@ -90,6 +91,18 @@ def scatter_threads(nnz: int, n_minor: int, width: int = 1) -> int:
     return int(max(1, min(numba.get_num_threads(), affordable, balanced)))
 
 
+@numba.njit(cache=True, inline="always")
+def _scatter_matvec_range(major_ptr, values, value_ptr, indices, x, start, end, out):
+    for j in range(start, end):
+        xj = x[j]
+        if xj == 0:
+            continue
+        for u in range(major_ptr[j], major_ptr[j + 1]):
+            val = values[u] * xj
+            for k in range(value_ptr[u], value_ptr[u + 1]):
+                out[indices[k]] += val
+
+
 @numba.njit(cache=True)
 def _major_matvec(major_ptr, values, value_ptr, indices, x, n_major, n_minor):
     """y = A @ x where A's major axis (columns for VCSC) has length n_major.
@@ -97,14 +110,7 @@ def _major_matvec(major_ptr, values, value_ptr, indices, x, n_major, n_minor):
     x has length n_major, output y has length n_minor.
     """
     y = np.zeros(n_minor, dtype=values.dtype)
-    for j in range(n_major):
-        xj = x[j]
-        if xj == 0:
-            continue
-        for u in range(major_ptr[j], major_ptr[j + 1]):
-            val = values[u] * xj
-            for k in range(value_ptr[u], value_ptr[u + 1]):
-                y[indices[k]] += val
+    _scatter_matvec_range(major_ptr, values, value_ptr, indices, x, 0, n_major, y)
     return y
 
 
@@ -127,34 +133,46 @@ def _minor_matvec(major_ptr, values, value_ptr, indices, x, n_major):
     return y
 
 
+@numba.njit(cache=True, inline="always")
+def _scatter_matmat_range(major_ptr, values, value_ptr, indices, b, start, end, out):
+    width = b.shape[1]
+    for j in range(start, end):
+        brow = b[j]
+        for u in range(major_ptr[j], major_ptr[j + 1]):
+            val = values[u]
+            for k in range(value_ptr[u], value_ptr[u + 1]):
+                acc = out[indices[k]]
+                for c in range(width):
+                    acc[c] += val * brow[c]
+
+
 @numba.njit(cache=True)
 def _major_matmat(major_ptr, values, value_ptr, indices, b, n_major, n_minor):
     """Y = A @ B where A's major axis has length n_major, B is (n_major, k)."""
-    k = b.shape[1]
-    y = np.zeros((n_minor, k), dtype=values.dtype)
-    for j in range(n_major):
-        for u in range(major_ptr[j], major_ptr[j + 1]):
-            val = values[u]
-            for idx in range(value_ptr[u], value_ptr[u + 1]):
-                row = indices[idx]
-                for c in range(k):
-                    y[row, c] += val * b[j, c]
+    y = np.zeros((n_minor, b.shape[1]), dtype=values.dtype)
+    _scatter_matmat_range(major_ptr, values, value_ptr, indices, b, 0, n_major, y)
     return y
 
 
 @numba.njit(cache=True, parallel=True)
-def _minor_matmat(major_ptr, values, value_ptr, indices, b, n_major):
-    """Y = B @ A, i.e. B is (k, n_minor), contracting over the minor axis."""
-    k = b.shape[0]
-    y = np.zeros((k, n_major), dtype=values.dtype)
+def _minor_matmat(major_ptr, values, value_ptr, indices, bt, n_major):
+    """Y^T = A_major @ B^T where ``bt`` is ``(n_minor, k)`` C-contiguous; returns ``(n_major, k)``.
+
+    Walking ``bt`` and ``yt`` with the width ``k`` as the trailing (unit-stride)
+    axis keeps every inner loop contiguous in L1 instead of striding across
+    ``n_minor``/``n_major`` on every nonzero.
+    """
+    k = bt.shape[1]
+    yt = np.zeros((n_major, k), dtype=values.dtype)
     for j in numba.prange(n_major):  # ty: ignore[not-iterable]
+        yrow = yt[j]
         for u in range(major_ptr[j], major_ptr[j + 1]):
             val = values[u]
             for idx in range(value_ptr[u], value_ptr[u + 1]):
-                col = indices[idx]
+                brow = bt[indices[idx]]
                 for c in range(k):
-                    y[c, j] += val * b[c, col]
-    return y
+                    yrow[c] += val * brow[c]
+    return yt
 
 
 @numba.njit(cache=True, parallel=True)
@@ -249,15 +267,7 @@ def _major_matvec_par(major_ptr, values, value_ptr, indices, x, n_major, n_minor
     for t in numba.prange(nthreads):  # ty: ignore[not-iterable]
         start = t * span
         end = min(n_major, start + span)
-        local = partial[t]
-        for j in range(start, end):
-            xj = x[j]
-            if xj == 0:
-                continue
-            for u in range(major_ptr[j], major_ptr[j + 1]):
-                val = values[u] * xj
-                for k in range(value_ptr[u], value_ptr[u + 1]):
-                    local[indices[k]] += val
+        _scatter_matvec_range(major_ptr, values, value_ptr, indices, x, start, end, partial[t])
     # `partial.sum(axis=0)` would widen a narrow dtype (uint16 -> uint64) and
     # so return a different dtype than the serial kernel for the same input.
     out = np.zeros(n_minor, dtype=values.dtype)
@@ -274,15 +284,7 @@ def _major_matmat_par(major_ptr, values, value_ptr, indices, b, n_major, n_minor
     for t in numba.prange(nthreads):  # ty: ignore[not-iterable]
         start = t * span
         end = min(n_major, start + span)
-        local = partial[t]
-        for j in range(start, end):
-            brow = b[j]
-            for u in range(major_ptr[j], major_ptr[j + 1]):
-                val = values[u]
-                for k in range(value_ptr[u], value_ptr[u + 1]):
-                    acc = local[indices[k]]
-                    for c in range(width):
-                        acc[c] += val * brow[c]
+        _scatter_matmat_range(major_ptr, values, value_ptr, indices, b, start, end, partial[t])
     out = np.zeros((n_minor, width), dtype=values.dtype)
     for t in range(nthreads):
         out += partial[t]
@@ -332,23 +334,11 @@ def major_matmat(major_ptr, values, value_ptr, indices, b, n_major, n_minor):
 
 
 def minor_matmat(major_ptr, values, value_ptr, indices, b, n_major):
-    values, b = _promote(values, np.ascontiguousarray(b))
-    return _minor_matmat(major_ptr, values, value_ptr, indices, b, n_major)
+    values, bt = _promote(values, np.ascontiguousarray(b.T))
+    return _minor_matmat(major_ptr, values, value_ptr, indices, bt, n_major).T
 
 
 # -- minor-axis selection ----------------------------------------------------
-
-
-@numba.njit(cache=True, parallel=True)
-def _minor_select_counts(value_ptr, indices, fanout, out_counts):
-    # A selection may name one index several times, so each stored element
-    # contributes ``fanout`` output entries rather than one.
-    n_slots = value_ptr.shape[0] - 1
-    for u in numba.prange(n_slots):  # ty: ignore[not-iterable]
-        c = 0
-        for k in range(value_ptr[u], value_ptr[u + 1]):
-            c += fanout[indices[k]]
-        out_counts[u] = c
 
 
 @numba.njit(cache=True, parallel=True)
@@ -363,13 +353,6 @@ def _minor_select_fill(
             for j in range(offsets[o], offsets[o + 1]):  # every destination of o
                 out_indices[pos] = positions[j]
                 pos += 1
-
-
-def minor_select_counts(value_ptr, indices, fanout):
-    """Output element count per stored (major, value) slot."""
-    counts = np.empty(value_ptr.shape[0] - 1, dtype=np.int64)
-    _minor_select_counts(value_ptr, indices, fanout, counts)
-    return counts
 
 
 def minor_select_fill(
@@ -471,10 +454,70 @@ def combined_select_counts(major_ptr, value_ptr, indices, idx, slot_offsets, fan
     return slot_ids, counts
 
 
-def combined_select_fill(
-    value_ptr, indices, offsets, positions, kept_slots, new_value_ptr, out_indices
-):
-    """Write remapped minor indices for ``kept_slots`` (reuses :func:`minor_select_fill`)."""
-    _minor_select_fill(
-        value_ptr, indices, offsets, positions, kept_slots, new_value_ptr, out_indices
-    )
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_vcs_major_is_row(
+    major_ptr: np.ndarray,
+    value_ptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a VCSR array."""
+    n_rows = major_ptr.shape[0] - 1
+    k = u.shape[1]
+    for i in numba.prange(n_rows):  # ty: ignore[not-iterable]
+        start = value_ptr[major_ptr[i]]
+        end = value_ptr[major_ptr[i + 1]]
+        for p in range(start, end):
+            j = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out
+
+
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_vcs_major_is_col(
+    major_ptr: np.ndarray,
+    value_ptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a VCSC array."""
+    n_cols = major_ptr.shape[0] - 1
+    k = u.shape[1]
+    for j in numba.prange(n_cols):  # ty: ignore[not-iterable]
+        start = value_ptr[major_ptr[j]]
+        end = value_ptr[major_ptr[j + 1]]
+        for p in range(start, end):
+            i = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out
+
+
+@numba.njit(cache=True, parallel=True)
+def sampled_dot_csr(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray:
+    """SDDMM ``u[i] @ v[j]`` at every stored ``(i, j)`` of a CSR matrix."""
+    n_rows = indptr.shape[0] - 1
+    k = u.shape[1]
+    for i in numba.prange(n_rows):  # ty: ignore[not-iterable]
+        for p in range(indptr[i], indptr[i + 1]):
+            j = indices[p]
+            acc = 0.0
+            for r in range(k):
+                acc += u[i, r] * v[j, r]
+            out[p] = acc
+    return out

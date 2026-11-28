@@ -43,7 +43,7 @@ from __future__ import annotations
 import contextlib
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numba
 import numpy as np
@@ -51,11 +51,17 @@ import numpy as np
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-__all__ = ["h5_dataset_kwargs", "numeric_only_compression", "read_array", "zarr_dataset_kwargs"]
+__all__ = [
+    "h5_contiguous_offset",
+    "h5_dataset_kwargs",
+    "numeric_only_compression",
+    "pread_into",
+    "read_array",
+    "zarr_dataset_kwargs",
+]
 
 _H5_COMPRESSION_KEYS = ("compression", "compression_opts")
-_ZARR_V2_COMPRESSION_KEYS = ("compressor",)
-_ZARR_V3_COMPRESSION_KEYS = ("compressors", "compressor")
+_ZARR_COMPRESSION_KEYS = ("compressors", "compressor")
 
 _ZSTD_LEVEL = 1
 # Registered HDF5 filter id for zstd (https://github.com/HDFGroup/hdf5_plugins).
@@ -71,22 +77,8 @@ def h5_dataset_kwargs() -> dict[str, Any]:
     return dict(hdf5plugin.Zstd(clevel=_ZSTD_LEVEL))
 
 
-def _is_zarr_v2() -> bool:
-    try:
-        import zarr
-
-        return getattr(zarr, "__version__", "").startswith("2.")
-    except Exception:
-        return False
-
-
 def zarr_dataset_kwargs() -> dict[str, Any]:
     """``dataset_kwargs`` for zstd-1 compression, understood by anndata's zarr writers."""
-    if _is_zarr_v2():
-        import numcodecs
-
-        return {"compressor": numcodecs.Zstd(level=_ZSTD_LEVEL)}
-
     import zarr.codecs
 
     return {"compressor": zarr.codecs.ZstdCodec(level=_ZSTD_LEVEL)}
@@ -160,31 +152,11 @@ def _numeric_only_h5() -> Iterator[None]:
 def _numeric_only_zarr() -> Iterator[None]:
     import zarr
 
-    if _is_zarr_v2():
-        zarr_group = cast(Any, zarr.Group)
-        original_ds = getattr(zarr_group, "create_dataset", None)
-        if original_ds is not None:
-            keys = _ZARR_V2_COMPRESSION_KEYS
-
-            def patched_ds(self: Any, name: str, **kwargs: Any) -> Any:
-                if _is_string_like(kwargs.get("dtype"), kwargs.get("data")):
-                    for key in keys:
-                        kwargs[key] = None
-                return original_ds(self, name, **kwargs)
-
-            zarr_group.create_dataset = patched_ds
-            try:
-                yield
-            finally:
-                zarr_group.create_dataset = original_ds
-            return
-
     original = zarr.Group.create_array
-    keys = _ZARR_V3_COMPRESSION_KEYS
 
     def patched(self: zarr.Group, name: str, **kwargs: Any) -> Any:
         if _is_string_like(kwargs.get("dtype"), kwargs.get("data")):
-            for key in keys:
+            for key in _ZARR_COMPRESSION_KEYS:
                 if key in kwargs:
                     kwargs[key] = None if key == "compressor" else ()
         return original(self, name, **kwargs)
@@ -304,17 +276,19 @@ def pread_into(fd: int, mv: memoryview, file_offset: int) -> None:
         mv[:] = os.pread(fd, n, file_offset)
 
 
-def _contiguous_h5_offset(ds: Any) -> int | None:
-    """File byte offset of a large contiguous, uncompressed, 1-D read-only POSIX HDF5 dataset."""
-    import h5py
-
+def h5_contiguous_offset(ds: Any, *, min_bytes: int = 0) -> int | None:
+    """File byte offset of a contiguous, uncompressed, 1-D read-only POSIX HDF5 dataset."""
+    try:
+        import h5py
+    except ImportError:
+        return None
     if not isinstance(ds, h5py.Dataset) or ds.ndim != 1 or ds.chunks is not None:
         return None
     if not hasattr(os, "pread") or ds.file.mode != "r" or ds.file.driver != "sec2":
         return None
     if ds.id.get_create_plist().get_nfilters() != 0:
         return None
-    if ds.shape[0] * ds.dtype.itemsize < _H5_CHUNK_BYTES:
+    if min_bytes and ds.shape[0] * ds.dtype.itemsize < min_bytes:
         return None
     offset = ds.id.get_offset()
     return None if offset is None else int(offset)
@@ -358,7 +332,7 @@ def read_array(ds: Any) -> np.ndarray:
     table = _chunk_table(ds) if _is_parallel_zstd(ds) else None
     if table is not None:
         return _read_chunks_parallel(ds, *table)
-    contig_offset = _contiguous_h5_offset(ds)
+    contig_offset = h5_contiguous_offset(ds, min_bytes=_H5_CHUNK_BYTES)
     if contig_offset is not None:
         return _read_contiguous_parallel(ds, contig_offset)
     import hdf5plugin  # noqa: F401  -- registers the zstd/Blosc2 HDF5 filters

@@ -59,7 +59,7 @@ from vsparse._norm_common import _g
 from vsparse._ops import accumulator_threads
 
 if TYPE_CHECKING:
-    from vsparse._vcs_norm import _VCSNormalizedBase
+    from vsparse._norm_common import NormalizedViewBase
 
 #: The major-aligned kernels cut the major axis into this many nonzero-balanced chunks per
 #: thread. More than one lets a thread that finishes early take up the remaining work only if
@@ -305,7 +305,7 @@ def _bounds(arr: Any, nchunks: int) -> np.ndarray:
     return _nnz_balanced_bounds(arr.major_ptr, arr.value_ptr, nchunks)
 
 
-def normalized_at_dense(nview: _VCSNormalizedBase, other: Any) -> np.ndarray:
+def normalized_at_dense(nview: NormalizedViewBase, other: Any) -> np.ndarray:
     """``nview @ other`` -- normalized-view-on-the-left sparse-dense product."""
     arr = nview._arr
     n_cols = arr.shape[1]
@@ -353,7 +353,7 @@ def normalized_at_dense(nview: _VCSNormalizedBase, other: Any) -> np.ndarray:
     return out[:, 0] if squeeze else out
 
 
-def dense_at_normalized(nview: _VCSNormalizedBase, other: Any) -> np.ndarray:
+def dense_at_normalized(nview: NormalizedViewBase, other: Any) -> np.ndarray:
     """``other @ nview`` -- normalized-view-on-the-right dense-sparse product."""
     arr = nview._arr
     n_rows = arr.shape[0]
