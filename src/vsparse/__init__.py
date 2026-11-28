@@ -8,7 +8,7 @@ AnnData subclass that holds a VCSC/VCSR array as ``X`` directly.
 
 from vsparse._anndata import from_anndata, to_layer
 from vsparse._anndata_class import VCSCAnnData
-from vsparse._base import VCSCArray, VCSRArray
+from vsparse._base import VCSCArray, VCSRArray, sampled_dot
 from vsparse._cuda import CudaNormalizedView, cuda_is_available
 from vsparse._gds import CudaStreamedView, open_gpu_stream
 from vsparse._norm_common import RECIPES, Recipe
@@ -31,6 +31,7 @@ __all__ = [
     "from_anndata",
     "load_packed",
     "open_gpu_stream",
+    "sampled_dot",
     "to_layer",
 ]
 
