@@ -4,11 +4,12 @@ A small suite CI runs as a regression gate, plus larger cases for running by
 hand.
 
 ```sh
-uv run python -m benchmarks.run --set fast            # run + compare (what CI does)
-uv run python -m benchmarks.run --set slow            # the larger cases
-uv run python -m benchmarks.run --set cuda            # the GPU cases (needs a device)
+uv run python -m benchmarks.run --set fast            # synthetic CPU cases
+uv run python -m benchmarks.run --set downstream      # IBDverse CPU cases (needs /opt/IVCSC)
+uv run python -m benchmarks.run --set slow            # larger synthetic CPU cases
+uv run python -m benchmarks.run --set cuda            # GPU cases (needs RTX 5080 + /opt/IVCSC)
 uv run python -m benchmarks.run --case matvec_vs_scipy
-uv run python -m benchmarks.run --set fast --record   # rewrite baselines.json
+uv run python -m benchmarks.run --set downstream --record  # rewrite baselines.json
 ```
 
 Exits nonzero if a gated metric exceeds its ceiling.

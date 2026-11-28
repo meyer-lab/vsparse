@@ -1,11 +1,59 @@
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
+
+IBDVERSE_PATH = Path(
+    os.environ.get("VSPARSE_BENCH_IBDVERSE", "/opt/IVCSC/full_IBD_cohort.ivcsc.h5ad")
+)
+
+
+def require_ibdverse() -> Path:
+    """Return the IBDverse IVCSR path, failing loudly if it is absent."""
+    if not IBDVERSE_PATH.exists():
+        raise FileNotFoundError(
+            f"IBDverse dataset not found at {IBDVERSE_PATH} "
+            "(set VSPARSE_BENCH_IBDVERSE to override)"
+        )
+    return IBDVERSE_PATH
+
+
+def load_ibdverse_rows(n_rows: int):
+    """Load the first ``n_rows`` cells of IBDverse as a :class:`VCSRArray`."""
+    import h5py
+    import hdf5plugin  # noqa: F401
+
+    from vsparse._io import read_vcs_subset
+
+    path = require_ibdverse()
+    with h5py.File(path, "r") as f:
+        return read_vcs_subset(f["X"], np.arange(n_rows, dtype=np.int64), None)
+
+
+def load_ibdverse_top_genes(n_genes: int = 1_000, *, sample_rows: int = 50_000):
+    """Load all ~1.19M cells of IBDverse restricted to the ``n_genes`` highest-count genes.
+
+    Picking the gene set from a 50k-cell prefix avoids decoding the full 3.65B-nnz
+    matrix just to filter columns, while yielding a >10%-density, ~1.2M-cell matrix.
+    """
+    import h5py
+    import hdf5plugin  # noqa: F401
+
+    from vsparse._io import read_vcs_subset
+
+    path = require_ibdverse()
+    with h5py.File(path, "r") as f:
+        sample = read_vcs_subset(f["X"], np.arange(sample_rows, dtype=np.int64), None)
+        gene_totals = sample.sum(axis=0)
+        top_genes = np.sort(np.argpartition(gene_totals, -n_genes)[-n_genes:]).astype(np.int64)
+        del sample, gene_totals
+        return read_vcs_subset(f["X"], None, top_genes)
 
 
 def best_time(fn: Callable[[], Any], repeat: int = 7) -> float:

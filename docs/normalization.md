@@ -36,8 +36,8 @@ va = vsparse.load_packed("dataset.ivcsr.h5ad")
 nv = va.X.normalized("parafac2")
 
 # Matrix products fuse the recipe and centering on the fly
-Y = nv @ B          # (n_cells, k)
-Z = B_left @ nv     # (k, n_genes)
+Y = nv @ B  # (n_cells, k)
+Z = B_left @ nv  # (k, n_genes)
 
 # Exact reductions without materializing
 total_norm_sq = nv.norm_sq()

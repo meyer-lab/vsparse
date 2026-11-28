@@ -68,7 +68,11 @@ jobs:
 
   benchmarks:
     name: Benchmark Regression Gate
-    runs-on: ubuntu-latest
+    # Runs on the self-hosted runner so the downstream IBDverse cases can read
+    # /opt/IVCSC/full_IBD_cohort.ivcsc.h5ad and timing stays on consistent
+    # hardware. Guarded against forked PRs for the same reason as `cuda`.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: self-hosted
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -76,7 +80,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.0.1
         with:
-          enable-cache: true
+          enable-cache: false
           python-version: "3.12"
 
       - name: Install dependencies
@@ -86,17 +90,18 @@ jobs:
 
       # Fails if a gated metric exceeds its ceiling in benchmarks/baselines.json.
       # Memory and layout numbers are deterministic and gated tightly; timing is
-      # recorded as a ratio against scipy in the same process, and gated loosely,
-      # because a shared runner's absolute speed means nothing. See benchmarks/README.md.
-      - name: Run benchmark gate
+      # recorded as a ratio against scipy in the same process. See benchmarks/README.md.
+      - name: Run fast benchmark gate
         run: uv run python -m benchmarks.run --set fast
+
+      - name: Run downstream (IBDverse) benchmark gate
+        run: uv run python -m benchmarks.run --set downstream
 
   cuda:
     name: CUDA Tests and Benchmarks
     # Any self-hosted runner, with no extra labels to register or keep in sync.
-    # That means the job can land on a machine without a usable GPU, which the
-    # "Assert a CUDA device is visible" step below turns into a loud failure
-    # rather than a silent skip -- the same check that has to be there anyway.
+    # The "Pin to RTX 5080" and "Assert a CUDA device is visible" steps below
+    # turn a missing 5080 into a loud failure rather than a silent skip.
     # Forked PRs never see this runner, and `pull_request` from a fork cannot
     # reach a self-hosted runner regardless -- but the guard is explicit so an
     # untrusted PR can never run code on our own hardware.
@@ -115,12 +120,20 @@ jobs:
           enable-cache: false
           python-version: "3.12"
 
-      # Informational, and deliberately non-fatal: on a runner with no GPU at
-      # all this would otherwise fail first, with a bare "nvidia-smi: not
-      # found" instead of the actionable message the assert step below prints.
+      # Restrict CUDA jobs to the RTX 5080 (by UUID, so PCI index ordering
+      # cannot silently switch devices) and fail loudly if none is present.
+      - name: Pin to RTX 5080
+        run: |
+          uuid=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F, '/5080/ {gsub(/^ +| +$/, "", $1); print $1; exit}')
+          if [ -z "$uuid" ]; then
+            echo "No RTX 5080 found on this runner" >&2
+            exit 1
+          fi
+          echo "CUDA_VISIBLE_DEVICES=$uuid" >> "$GITHUB_ENV"
+
       - name: Show the device the job landed on
         continue-on-error: true
-        run: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv
+        run: nvidia-smi --id="$CUDA_VISIBLE_DEVICES" --query-gpu=name,driver_version,compute_cap,memory.total --format=csv
 
       - name: Install dependencies
         run: uv sync --all-extras --dev

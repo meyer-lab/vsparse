@@ -12,7 +12,23 @@
     "cpu_ratio_1t_raw": 1.5,
     "cpu_ratio_1t_scanpy": 1.5,
     "cuda_time_ratio_kernel_over_csr": 2.0,
-    "cuda_device_bytes_ratio_vs_csr": 1.1
+    "cuda_rmatmul_ratio_kernel_over_csr": 2.0,
+    "cuda_device_bytes_ratio_vs_csr": 1.1,
+    "matmul_ratio_vs_scipy": 2.0,
+    "rmatmul_ratio_vs_scipy": 2.0,
+    "subset_load_ratio_obs_0.1pct": 2.0,
+    "subset_load_ratio_obs_1pct_var_10pct": 2.0,
+    "subset_load_ratio_clustered_1pct": 2.0,
+    "vcsr_row_subset_ratio_vs_scipy": 2.5,
+    "vcsr_col_subset_ratio_vs_scipy": 2.5,
+    "vcsc_col_subset_ratio_vs_scipy": 2.5,
+    "vcsc_row_subset_ratio_vs_scipy": 2.5,
+    "sum_major_ratio_vs_scipy": 2.5,
+    "sum_minor_ratio_vs_scipy": 2.5,
+    "to_scipy_f32_ratio_vs_f64_cast": 2.0,
+    "to_scipy_f32_ratio_vs_raw": 2.0,
+    "slice_norms_ratio_vs_scipy": 2.0,
+    "norm_init_means_ratio_vs_to_scipy": 2.0
   },
   "cases": {
     "layout_bytes_per_nonzero": {
@@ -133,6 +149,38 @@
     "cuda_parafac2_rmatmul_misaligned_vs_csr": {
       "cuda_time_ratio_kernel_over_csr": 0.4632,
       "cuda_device_bytes_ratio_vs_csr": 0.3289
+    },
+    "downstream_ibdverse_norm_matmul_cpu": {
+      "matmul_ratio_vs_scipy": 0.2284,
+      "rmatmul_ratio_vs_scipy": 0.2351
+    },
+    "downstream_ibdverse_load_packed_subset": {
+      "subset_load_ratio_obs_0.1pct": 0.8567,
+      "subset_load_ratio_obs_1pct_var_10pct": 0.8933,
+      "subset_load_ratio_clustered_1pct": 0.8337
+    },
+    "downstream_ibdverse_subsetting": {
+      "vcsr_row_subset_ratio_vs_scipy": 0.6446,
+      "vcsr_col_subset_ratio_vs_scipy": 0.4634,
+      "vcsc_col_subset_ratio_vs_scipy": 0.6598,
+      "vcsc_row_subset_ratio_vs_scipy": 0.2649
+    },
+    "downstream_ibdverse_sum_axes": {
+      "sum_major_ratio_vs_scipy": 0.1074,
+      "sum_minor_ratio_vs_scipy": 0.0776
+    },
+    "downstream_ibdverse_to_scipy_f32": {
+      "to_scipy_f32_ratio_vs_f64_cast": 1.1995,
+      "to_scipy_f32_ratio_vs_raw": 0.7528
+    },
+    "downstream_ibdverse_parafac2_contract": {
+      "slice_norms_ratio_vs_scipy": 0.2436,
+      "norm_init_means_ratio_vs_to_scipy": 0.8815
+    },
+    "cuda_ibdverse_row_block_600m": {
+      "cuda_time_ratio_kernel_over_csr": 0.7392,
+      "cuda_rmatmul_ratio_kernel_over_csr": 0.7558,
+      "cuda_device_bytes_ratio_vs_csr": 0.2925
     }
   }
 }
