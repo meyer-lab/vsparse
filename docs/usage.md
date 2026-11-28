@@ -47,7 +47,9 @@ x @ v  # vector-matrix product, x: 1-D array of length n_rows
 v @ B  # matrix-matrix product, B: 2-D array with B.shape[0] == n_cols
 B @ v  # matrix-matrix product, B: 2-D array with B.shape[1] == n_rows
 v[:, [1, 3, 5]]  # major-axis (column, for VCSCArray) indexing
-v[0:2, 0:2]  # general 2-D indexing (falls back to scipy internally)
+v[0:2, 0:2]  # general 2-D slicing and fancy indexing (native parallel kernels)
+v.sampled_dot(U, V)  # sampled dot product u[i] @ v[j] at stored nonzeros
+v.as_linear_operator()  # SciPy LinearOperator wrapper
 ```
 
 Attach a decompressed result back onto an `AnnData` object as a layer:
@@ -230,11 +232,12 @@ out = B.T @ gpu  # the other direction, likewise
 ```
 
 The transfer keeps the value-compressed layout: `to_gpu()` uploads the same
-`major_ptr`/`values`/`value_ptr`/`indices` arrays the host holds, plus the
+`major_ptr`/`values`/`value_ptr`/`indices` arrays the host holds (narrowing `indices` to
+`uint16` when the minor axis has $\le 65{,}536$ entries), plus the
 $O(n_{\text{rows}} + n_{\text{cols}})$ statistics, never an expanded
 one-float-per-nonzero copy. That is the point on a device, where memory is the
-binding constraint: the benchmarks measure the device-resident view at 0.51x to
-0.62x the bytes of the equivalent CuPy CSR.
+binding constraint: on real single-cell matrices the device-resident view uses ~0.26x to
+0.33x the bytes of the equivalent `float32`/`int32` CuPy CSR.
 
 Keeping the layout is also why `vsparse` ships its own kernels. cuSPARSE reads
 CSR and CSC only, so nothing in CuPy can walk the two-level
