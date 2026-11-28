@@ -170,12 +170,12 @@
       "sum_minor_ratio_vs_scipy": 0.0776
     },
     "downstream_ibdverse_to_scipy_f32": {
-      "to_scipy_f32_ratio_vs_f64_cast": 1.1735,
-      "to_scipy_f32_ratio_vs_raw": 0.0466
+      "to_scipy_f32_ratio_vs_f64_cast": 1.1995,
+      "to_scipy_f32_ratio_vs_raw": 0.7528
     },
     "downstream_ibdverse_parafac2_contract": {
-      "slice_norms_ratio_vs_scipy": 0.2512,
-      "norm_init_means_ratio_vs_to_scipy": 0.0575
+      "slice_norms_ratio_vs_scipy": 0.2436,
+      "norm_init_means_ratio_vs_to_scipy": 0.8815
     },
     "cuda_ibdverse_row_block_600m": {
       "cuda_time_ratio_kernel_over_csr": 0.7392,
