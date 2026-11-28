@@ -143,18 +143,24 @@ def _major_matmat(major_ptr, values, value_ptr, indices, b, n_major, n_minor):
 
 
 @numba.njit(cache=True, parallel=True)
-def _minor_matmat(major_ptr, values, value_ptr, indices, b, n_major):
-    """Y = B @ A, i.e. B is (k, n_minor), contracting over the minor axis."""
-    k = b.shape[0]
-    y = np.zeros((k, n_major), dtype=values.dtype)
+def _minor_matmat(major_ptr, values, value_ptr, indices, bt, n_major):
+    """Y^T = A_major @ B^T where ``bt`` is ``(n_minor, k)`` C-contiguous; returns ``(n_major, k)``.
+
+    Walking ``bt`` and ``yt`` with the width ``k`` as the trailing (unit-stride)
+    axis keeps every inner loop contiguous in L1 instead of striding across
+    ``n_minor``/``n_major`` on every nonzero.
+    """
+    k = bt.shape[1]
+    yt = np.zeros((n_major, k), dtype=values.dtype)
     for j in numba.prange(n_major):  # ty: ignore[not-iterable]
+        yrow = yt[j]
         for u in range(major_ptr[j], major_ptr[j + 1]):
             val = values[u]
             for idx in range(value_ptr[u], value_ptr[u + 1]):
-                col = indices[idx]
+                brow = bt[indices[idx]]
                 for c in range(k):
-                    y[c, j] += val * b[c, col]
-    return y
+                    yrow[c] += val * brow[c]
+    return yt
 
 
 @numba.njit(cache=True, parallel=True)
@@ -332,8 +338,8 @@ def major_matmat(major_ptr, values, value_ptr, indices, b, n_major, n_minor):
 
 
 def minor_matmat(major_ptr, values, value_ptr, indices, b, n_major):
-    values, b = _promote(values, np.ascontiguousarray(b))
-    return _minor_matmat(major_ptr, values, value_ptr, indices, b, n_major)
+    values, bt = _promote(values, np.ascontiguousarray(b.T))
+    return _minor_matmat(major_ptr, values, value_ptr, indices, bt, n_major).T
 
 
 # -- minor-axis selection ----------------------------------------------------
