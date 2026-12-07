@@ -21,6 +21,7 @@ internals changed shape.
 
 from __future__ import annotations
 
+import inspect
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -275,20 +276,29 @@ def _read_ivcs_subset(
 def _register() -> None:
     from anndata._io.specs.registry import _REGISTRY, IOSpec
 
+    # Typed as Any: the signatures below differ between anndata versions.
+    reg: Any = _REGISTRY
+
+    # anndata <0.14 keys read/write registrations on a trailing ``modifiers``
+    # frozenset; 0.14 dropped that argument from has_read/has_write/register_read.
+    mod: tuple[frozenset[str], ...] = (
+        (frozenset(),) if len(inspect.signature(reg.has_read).parameters) == 3 else ()
+    )
+
     for store_type in (h5py.Group, zarr.Group):
         for cls, spec_name in ((VCSCArray, "vcsc"), (VCSRArray, "vcsr")):
             spec = IOSpec(spec_name, _SPEC_VERSION)
-            if not _REGISTRY.has_write(store_type, cls, frozenset()):
+            if not reg.has_write(store_type, cls, *mod):
                 _REGISTRY.register_write(store_type, cls, spec)(_write_vcs)
-            if not _REGISTRY.has_read(store_type, spec, frozenset()):
-                _REGISTRY.register_read(store_type, spec, frozenset())(_make_read_vcs(cls))
+            if not reg.has_read(store_type, spec, *mod):
+                reg.register_read(store_type, spec, *mod)(_make_read_vcs(cls))
         for cls, spec_name in _IVCS_SPEC_NAMES.items():
             spec_v1 = IOSpec(spec_name, _IVCS_SPEC_VERSION_V1)
-            if not _REGISTRY.has_read(store_type, spec_v1, frozenset()):
-                _REGISTRY.register_read(store_type, spec_v1, frozenset())(_make_read_ivcs_v1(cls))
+            if not reg.has_read(store_type, spec_v1, *mod):
+                reg.register_read(store_type, spec_v1, *mod)(_make_read_ivcs_v1(cls))
             spec_v2 = IOSpec(spec_name, _IVCS_SPEC_VERSION)
-            if not _REGISTRY.has_read(store_type, spec_v2, frozenset()):
-                _REGISTRY.register_read(store_type, spec_v2, frozenset())(_make_read_ivcs_v2(cls))
+            if not reg.has_read(store_type, spec_v2, *mod):
+                reg.register_read(store_type, spec_v2, *mod)(_make_read_ivcs_v2(cls))
 
 
 _register()
