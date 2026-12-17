@@ -44,6 +44,7 @@ from vsparse._cuda import (
     _prep_dense_right,
     _require_cupy,
     _sm_count,
+    interleave_gene_stats,
 )
 from vsparse._indexutils import nnz_blocks
 from vsparse._norm_common import (
@@ -404,7 +405,7 @@ class CudaStreamedView:
                 2 * self._idx_scratch[0].nbytes
                 + 2 * self._packed_staging[0].nbytes
                 + self._dec_table.nbytes
-                + (self.shape[0] + 3 * self.shape[1]) * 4
+                + (self.shape[0] + 5 * self.shape[1]) * 4
             )
             self._resident: dict[int, _ResidentBlock] = {}
             self._populate_residency_cache(max(0, self._budget - overhead))
@@ -417,6 +418,7 @@ class CudaStreamedView:
             self.row_scale = cp.asarray(rs, dtype=DEVICE_DTYPE)
             self.gene_scale = cp.asarray(gs, dtype=DEVICE_DTYPE)
             self.col_mean, self.col_post_scale = self._compute_column_stats()
+            self.gene_stats = interleave_gene_stats(self.gene_scale, self.col_post_scale)
         except Exception:
             self.close()
             raise
@@ -612,6 +614,7 @@ class CudaStreamedView:
             gene_scale=self.gene_scale,
             col_mean=self.col_mean,
             col_post_scale=self.col_post_scale,
+            gene_stats=self.gene_stats,
             sm_count=self.sm_count,
         )
         if B is not None and out_ab is not None:
