@@ -186,6 +186,21 @@ def test_matmul_across_the_uint16_boundary(cls, n_minor):
     assert_close(left @ gpu, left @ nv)
 
 
+def test_gene_stats_interleave_the_two_gene_statistics(mat):
+    """The kernels read ``(gene_scale, col_post_scale)`` as one float2 per gene."""
+    import cupy as cp
+
+    for maker in (VCSRArray, VCSCArray):
+        gpu = maker.from_scipy(mat).normalized("pearson").to_gpu()
+        assert gpu.gene_stats.dtype == cp.float32
+        assert gpu.gene_stats.flags.c_contiguous
+        assert gpu.gene_stats.shape == (gpu.gene_scale.shape[0], 2)
+        np.testing.assert_array_equal(cp.asnumpy(gpu.gene_stats[:, 0]), cp.asnumpy(gpu.gene_scale))
+        np.testing.assert_array_equal(
+            cp.asnumpy(gpu.gene_stats[:, 1]), cp.asnumpy(gpu.col_post_scale)
+        )
+
+
 def test_stats_are_float32_on_device(mat):
     """Nothing floating-point survives the transfer at float64."""
     import cupy as cp
