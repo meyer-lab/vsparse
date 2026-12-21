@@ -1,9 +1,15 @@
 """GPU-streamed and VRAM-compressed normalized views for IVCSR v2 files (#76).
 
 :func:`open_gpu_stream` opens an IVCSR v2 (static-Huffman) ``.h5ad`` file and
-returns a :class:`CudaStreamedView` supporting ``gv @ B``, ``B @ gv``, and
-single-pass ``gv.matmul_both(B, C)`` without ever holding the full unpacked
-``indices`` array in host RAM or VRAM.
+returns a :class:`CudaStreamedView` supporting ``gv @ B``, ``B @ gv``,
+single-pass ``gv.matmul_both(B, C)``, and the ``gv.norm_sq()`` /
+``gv.slice_norms(condition_idxs, n_cond)`` reductions without ever holding the
+full unpacked ``indices`` array in host RAM or VRAM. The two norms are the
+reductions ``parafac2`` asks a data matrix for -- ``extract_dataset_info`` calls
+``norm_sq`` on every fit -- and the in-memory
+:class:`~vsparse._cuda.CudaNormalizedView` already provided them. As with that
+view, the products here return ``float32`` CuPy arrays rather than the
+``float64`` NumPy arrays ``parafac2.matrix``'s contract documents.
 
 Architecture:
 
@@ -36,9 +42,13 @@ from vsparse import _compression, _huffman, _io, _stats
 from vsparse._cuda import (
     _APPLY_G_SRC,
     _C_TYPES,
+    _WARP,
+    _WARPS_PER_BLOCK,
     DEVICE_DTYPE,
     CudaNormalizedView,
+    _grid,
     _index_dtype,
+    _norm_sq_module,
     _pointer_dtype,
     _prep_dense,
     _prep_dense_right,
@@ -55,6 +65,7 @@ from vsparse._norm_common import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from os import PathLike
 
 __all__ = ["CudaStreamedView", "open_gpu_stream"]
@@ -323,7 +334,14 @@ class CudaStreamedView:
     """Block-streamed and VRAM-compressed normalized view over an IVCSR v2 ``.h5ad`` file.
 
     Built by :func:`open_gpu_stream`. Implements ``self @ B``, ``B @ self``,
-    and single-pass :meth:`matmul_both`.
+    single-pass :meth:`matmul_both`, and the :meth:`norm_sq` / :meth:`slice_norms`
+    reductions. Each of those reads the matrix in exactly one streamed pass over
+    the row blocks.
+
+    :meth:`norm_sq` and :meth:`slice_norms` are the two reductions ``parafac2``
+    asks a data matrix for, and match :class:`~vsparse._cuda.CudaNormalizedView`'s.
+    As with that view, the products return ``float32`` CuPy arrays, not the
+    ``float64`` NumPy arrays ``parafac2.matrix``'s contract documents.
     """
 
     __array_ufunc__ = None
@@ -622,27 +640,36 @@ class CudaStreamedView:
         if Ct is not None and out_ca_t is not None:
             view._run("rmatmul_delta_csr", Ct[blk.r0 : blk.r1], out_ca_t, n_rows_blk)
 
+    def _pipelined_blocks(self) -> Iterator[tuple[int, tuple[Any, Any, Any, Any, _BlockMeta]]]:
+        """Yield ``(slot, prepared_block)`` for every block, in order, in one streamed pass.
+
+        Block *i + 1* is decoded (and read from disk, if not resident) on stream
+        ``(i + 1) & 1`` while the caller runs its kernels on block *i* under
+        ``self._streams[slot]``. Both streams are synchronized once the generator
+        is exhausted, so callers must consume it fully rather than breaking early.
+        """
+        n_blocks = len(self._blocks)
+        if n_blocks == 0:
+            return
+        cur = self._prepare_block(0, 0)
+        for i in range(n_blocks):
+            slot = i & 1
+            nxt = self._prepare_block(i + 1, (i + 1) & 1) if i + 1 < n_blocks else None
+            yield slot, cur
+            if nxt is not None:
+                cur = nxt
+        for s in self._streams:
+            s.synchronize()
+
     def _stream_products(self, B: Any | None, Ct: Any | None) -> tuple[Any | None, Any | None]:
         cp = self._cp
         n_rows, n_cols = self.shape
         out_ab = cp.zeros((n_rows, B.shape[1]), dtype=DEVICE_DTYPE) if B is not None else None
         out_ca_t = cp.zeros((n_cols, Ct.shape[1]), dtype=DEVICE_DTYPE) if Ct is not None else None
 
-        n_blocks = len(self._blocks)
-        if n_blocks == 0:
-            return out_ab, out_ca_t
-
-        # Pipeline: decode block i+1 on stream (i+1)&1 while running matmul for block i on stream i&1.
-        cur = self._prepare_block(0, 0)
-        for i in range(n_blocks):
-            slot = i & 1
-            nxt = self._prepare_block(i + 1, (i + 1) & 1) if i + 1 < n_blocks else None
+        for slot, cur in self._pipelined_blocks():
             with self._streams[slot]:
                 self._run_block(*cur, B, out_ab, Ct, out_ca_t)
-            if nxt is not None:
-                cur = nxt
-        for s in self._streams:
-            s.synchronize()
         return out_ab, out_ca_t
 
     def __matmul__(self, other: Any) -> Any:
@@ -662,6 +689,91 @@ class CudaStreamedView:
         out = cp.ascontiguousarray(out_t.T)
         out += B2.sum(axis=1)[:, None] * (-self.means)[None, :]
         return out[0, :] if squeeze else out
+
+    # -- norms ----------------------------------------------------------------
+
+    def _run_norm_block(
+        self,
+        mp_d: Any,
+        val_d: Any,
+        vp_d: Any,
+        idx_d: Any,
+        blk: _BlockMeta,
+        means: Any,
+        out_sq: Any,
+        out_cross: Any,
+    ) -> None:
+        """Accumulate one block's per-row ``sum(Delta^2)`` and ``sum(Delta * means)`` terms."""
+        n_rows_blk = blk.r1 - blk.r0
+        if n_rows_blk <= 0 or blk.nnz == 0:
+            return  # empty block: its rows contribute 0, already in the zeroed outputs
+        _norm_sq_module(self._idx_dtype, self._ptr_dtype).get_function("norm_sq_csr")(
+            _grid(n_rows_blk),
+            (_WARP, _WARPS_PER_BLOCK),
+            (
+                mp_d,
+                val_d,
+                vp_d,
+                idx_d,
+                self.row_scale[blk.r0 : blk.r1],
+                self.gene_scale,
+                self.col_post_scale,
+                means,
+                np.int32(self.recipe.g_code),
+                out_sq[blk.r0 : blk.r1],
+                out_cross[blk.r0 : blk.r1],
+                np.int64(n_rows_blk),
+            ),
+        )
+
+    def _stream_norm_terms(self) -> tuple[Any, Any, float]:
+        """One streamed pass returning per-row ``(sum(Delta^2), sum(Delta * means))`` and
+        ``sum(means^2)``, all accumulated in ``float64``."""
+        cp = self._cp
+        n_rows = self.shape[0]
+        out_sq = cp.zeros(n_rows, dtype=cp.float64)
+        out_cross = cp.zeros(n_rows, dtype=cp.float64)
+        means = self.means
+        means64 = means.astype(cp.float64)
+        offset_sq_sum = float(cp.sum(means64 * means64))
+        for slot, cur in self._pipelined_blocks():
+            with self._streams[slot]:
+                self._run_norm_block(*cur, means, out_sq, out_cross)
+        return out_sq, out_cross, offset_sq_sum
+
+    def norm_sq(self) -> float:
+        """Squared Frobenius norm of the full normalized matrix, in one streamed ``float64`` pass.
+
+        Matches :meth:`vsparse.CudaNormalizedView.norm_sq`: the norm is taken over the
+        normalized *and* centred matrix whenever the recipe centres.
+        """
+        n_rows, n_cols = self.shape
+        if n_rows == 0 or n_cols == 0:
+            return 0.0
+        out_sq, out_cross, offset_sq_sum = self._stream_norm_terms()
+        total_sq = float(out_sq.sum())
+        total_cross = float(out_cross.sum())
+        return float(total_sq - 2.0 * total_cross + n_rows * offset_sq_sum)
+
+    def slice_norms(self, condition_idxs: Any, n_cond: int) -> Any:
+        """Per-condition Frobenius norms of the normalized matrix's rows, as a ``float64`` array.
+
+        ``condition_idxs`` assigns each row to one of ``n_cond`` conditions; the returned
+        CuPy ``float64`` array has length ``n_cond`` (conditions with no rows give ``0.0``).
+        Reads the matrix in a single streamed pass, matching
+        :meth:`vsparse.CudaNormalizedView.slice_norms`.
+        """
+        cp = self._cp
+        n_rows, n_cols = self.shape
+        if n_rows == 0 or n_cols == 0:
+            return cp.zeros(n_cond, dtype=cp.float64)
+        cond_dev = cp.asarray(condition_idxs, dtype=cp.int32)
+        out_sq, out_cross, offset_sq_sum = self._stream_norm_terms()
+        counts = cp.bincount(cond_dev, minlength=n_cond).astype(cp.float64)
+        total_sq = cp.bincount(cond_dev, weights=out_sq, minlength=n_cond)
+        total_cross = cp.bincount(cond_dev, weights=out_cross, minlength=n_cond)
+        sq = total_sq - 2.0 * total_cross + counts * offset_sq_sum
+        return cp.sqrt(cp.clip(sq, 0.0, None))
 
     def matmul_both(self, B: Any, C: Any) -> tuple[Any, Any]:
         """Compute ``(self @ B, C @ self)`` in a single streamed pass over the blocks."""

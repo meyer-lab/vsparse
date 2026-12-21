@@ -3,8 +3,9 @@
 `vsparse.open_gpu_stream` streams an IVCSR v2 `.h5ad` file directly to an NVIDIA GPU in
 row blocks, supporting the same normalized matrix products as
 {class}`~vsparse.CudaNormalizedView` (`gv @ B`, `B @ gv`) plus a fused single-pass
-`gv.matmul_both(B, C)` — without ever holding the full unpacked `indices` array in host
-RAM or VRAM.
+`gv.matmul_both(B, C)`, and the same norm reductions (`gv.norm_sq()`,
+`gv.slice_norms(condition_idxs, n_cond)`) — without ever holding the full unpacked
+`indices` array in host RAM or VRAM.
 
 ## When to use it
 
@@ -49,6 +50,10 @@ with vsparse.open_gpu_stream(
 
     # Preferred in iterative fits (e.g. PARAFAC2 / SVD): computes both in one pass
     ab, ca = gv.matmul_both(B, C)
+
+    # Norms of the normalized (and, for centring recipes, centred) matrix
+    total = gv.norm_sq()  # float
+    per_cond = gv.slice_norms(condition_idxs, n_cond)  # (n_cond,) float64 CuPy array
 ```
 
 Using a `with` block (or calling `gv.close()`) closes the underlying HDF5 handle and file
@@ -94,6 +99,29 @@ Iterative decompositions such as PARAFAC2 or randomized SVD need both `gv @ B` a
 `C @ gv` every iteration. Calling them separately reads any non-resident blocks from disk
 twice. `gv.matmul_both(B, C)` decodes each block once and runs both products before moving
 to the next block.
+
+### Norms for PARAFAC2
+
+`gv.norm_sq()` returns the squared Frobenius norm of the full normalized matrix as a
+Python `float`, and `gv.slice_norms(condition_idxs, n_cond)` returns the per-condition
+Frobenius norms as a length-`n_cond` `float64` CuPy array (conditions with no rows give
+`0.0`). Both match {class}`~vsparse.CudaNormalizedView` exactly, including the centring
+correction applied by recipes such as `"parafac2"`, `"scanpy"`, and `"pearson"`.
+
+Each call reads the matrix in a single streamed pass: one `norm_sq_csr` launch per row
+block accumulates the per-row `sum(Delta^2)` and `sum(Delta * means)` terms in `float64`,
+and the centring correction is applied once at the end. `norm_sq` and `slice_norms` share
+that pass, so neither reads a non-resident block more than once per call.
+
+These are the two reductions `parafac2` asks a data matrix for:
+`parafac2.utils.extract_dataset_info` calls `as_matrix(X, means)` and then `X.norm_sq()`
+unconditionally, and `X.slice_norms(cond, n_cond)` when `normalize_slices=True`. Both are
+therefore needed even by a fit that otherwise only takes matrix products, and a streamed
+view previously had neither while {class}`~vsparse.CudaNormalizedView` had both.
+
+Note that `parafac2.matrix`'s contract documents matrix products returning `float64` NumPy
+arrays; both `CudaStreamedView` and {class}`~vsparse.CudaNormalizedView` return `float32`
+CuPy arrays instead.
 
 ## Normalization statistics
 
