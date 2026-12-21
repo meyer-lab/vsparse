@@ -105,3 +105,58 @@ def test_gpu_stream_large_escaped_gaps(tmp_path):
     B = rng.normal(size=(n_vars, 8)).astype(np.float32)
     with open_gpu_stream(path, recipe="parafac2", max_block_nnz=300) as gv:
         np.testing.assert_allclose(cp.asnumpy(gv @ B), cp.asnumpy(ref @ B), rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.parametrize("recipe", ["raw", "cp10k_log1p", "parafac2", "pearson"])
+@pytest.mark.parametrize(
+    ("budget", "max_block_nnz"),
+    [
+        ("1GB", 2000),  # all blocks resident compressed in VRAM
+        (1, 1500),  # forced disk streaming (0 resident blocks)
+        (1, 1),  # single-row blocks
+    ],
+    ids=["resident", "streamed", "single_row"],
+)
+def test_gpu_stream_norms_match_to_gpu(tmp_path, recipe, budget, max_block_nnz):
+    """``norm_sq``/``slice_norms`` on a streamed view match the in-memory GPU view."""
+    import cupy as cp
+
+    path, va = _write_vcsr_h5ad(tmp_path)
+    assert va.X is not None
+    ref = va.X.normalized(recipe).to_gpu()
+
+    n_cond = 6
+    rng = np.random.default_rng(23)
+    # Conditions 0..n_cond-2 are populated; condition n_cond-1 is left empty.
+    cond = rng.integers(0, n_cond - 1, size=va.shape[0]).astype(np.int32)
+    assert not np.any(cond == n_cond - 1)
+    assert len(np.unique(cond)) == n_cond - 1
+
+    with open_gpu_stream(
+        path, recipe=recipe, device_budget=budget, max_block_nnz=max_block_nnz
+    ) as gv:
+        if budget == "1GB":
+            assert gv.n_resident_blocks == gv.n_blocks
+        else:
+            assert gv.n_resident_blocks == 0
+
+        np.testing.assert_allclose(gv.norm_sq(), ref.norm_sq(), rtol=1e-4, atol=1e-4)
+
+        got = gv.slice_norms(cond, n_cond)
+        assert got.dtype == cp.float64
+        assert got.shape == (n_cond,)
+        np.testing.assert_allclose(
+            cp.asnumpy(got), cp.asnumpy(ref.slice_norms(cond, n_cond)), rtol=1e-4, atol=1e-4
+        )
+        assert float(got[n_cond - 1]) == 0.0
+
+
+def test_gpu_stream_norms_all_rows_one_condition(tmp_path):
+    """``slice_norms`` with a single condition reduces to ``sqrt(norm_sq())``."""
+    import cupy as cp
+
+    path, va = _write_vcsr_h5ad(tmp_path)
+    cond = np.zeros(va.shape[0], dtype=np.int32)
+    with open_gpu_stream(path, recipe="parafac2", device_budget=1, max_block_nnz=900) as gv:
+        one = cp.asnumpy(gv.slice_norms(cond, 1))
+        np.testing.assert_allclose(one[0], np.sqrt(gv.norm_sq()), rtol=1e-5, atol=1e-5)

@@ -14,7 +14,7 @@ representation without digging through source files.
 | `sum(axis=None\|0\|1)` / `mean(...)` | Yes | Yes | Yes | — |
 | `min` / `max` / `getnnz` | Yes | — | — | — |
 | `group_sum` / `group_mean` / `group_nnz` | Yes | — | — | — |
-| `norm_sq()` / `slice_norms(cond, K)` | — | Yes (`float64`) | Yes (`float64` acc.) | — |
+| `norm_sq()` / `slice_norms(cond, K)` | — | Yes (`float64`) | Yes (`float64` acc.) | Yes (`float64` acc., one streamed pass) |
 | `sampled_dot(U, V)` (SDDMM) | Yes (CPU & `gpu=True`) | — | — | — |
 | `as_linear_operator()` | Yes | Yes | Yes (NumPy-facing) | — |
 | Zero-copy `major_slice` / `iter_blocks` | Yes | Yes | — | — |
@@ -51,6 +51,9 @@ than a single `float32`/`int32` CSR matrix.
 - **Normalized-view reductions:** `NormalizedViewBase` and `CudaNormalizedView` implement
   `sum(axis=None | 0 | 1)`, `mean(axis=None | 0 | 1)`, `norm_sq()`, and
   `slice_norms(condition_idxs, n_cond)` without materializing the dense or transformed matrix.
+  `CudaStreamedView` implements `norm_sq()` and `slice_norms(condition_idxs, n_cond)` as well,
+  each reading the matrix in a single streamed pass over the row blocks (see
+  [GPU streaming](gpu_streaming.md)).
 - **Grouped reductions:** `group_sum`, `group_mean`, and `group_nnz` collapse rows
   (`axis=0`) or columns (`axis=1`) into `n_groups` bins in a single parallel pass—useful for
   per-sample pseudobulk sums, per-condition library depth (`total=True`), or gene-set scores.
