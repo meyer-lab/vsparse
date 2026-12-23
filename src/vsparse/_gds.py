@@ -478,6 +478,17 @@ class CudaStreamedView:
             self._resident[idx] = _ResidentBlock(mp_d, val_d, vp_d, packed_dev, bo_d)
             used += blk_bytes
 
+    def _wait_for_current_stream(self) -> None:
+        """Order both pipeline streams after all work queued so far on the current stream.
+
+        The pipeline streams are non-blocking, so without this they would not wait
+        for operands and outputs prepared on the current stream (host copies, casts,
+        transposes, zero fills) before decoding and running blocks against them.
+        """
+        event = self._cp.cuda.get_current_stream().record()
+        for s in self._streams:
+            s.wait_event(event)
+
     def _prepare_block(self, idx: int, slot: int) -> tuple[Any, Any, Any, Any, _BlockMeta]:
         """Decode block ``idx`` into scratch ``slot`` on ``self._streams[slot]``."""
         blk = self._blocks[idx]
@@ -534,6 +545,7 @@ class CudaStreamedView:
         col_sumsq = cp.zeros(n_cols, dtype=cp.float64)
         kernel = _col_stats_kernel(self._idx_dtype, self._ptr_dtype)
 
+        self._wait_for_current_stream()
         for idx in range(len(self._blocks)):
             slot = idx & 1
             mp_d, val_d, vp_d, idx_d, blk = self._prepare_block(idx, slot)
@@ -645,12 +657,15 @@ class CudaStreamedView:
 
         Block *i + 1* is decoded (and read from disk, if not resident) on stream
         ``(i + 1) & 1`` while the caller runs its kernels on block *i* under
-        ``self._streams[slot]``. Both streams are synchronized once the generator
-        is exhausted, so callers must consume it fully rather than breaking early.
+        ``self._streams[slot]``. Both streams first wait for all work already queued
+        on the current stream, so operands and outputs the caller prepared there are
+        ready, and are synchronized once the generator is exhausted, so callers must
+        consume it fully rather than breaking early.
         """
         n_blocks = len(self._blocks)
         if n_blocks == 0:
             return
+        self._wait_for_current_stream()
         cur = self._prepare_block(0, 0)
         for i in range(n_blocks):
             slot = i & 1

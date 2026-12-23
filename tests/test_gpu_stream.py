@@ -160,3 +160,59 @@ def test_gpu_stream_norms_all_rows_one_condition(tmp_path):
     with open_gpu_stream(path, recipe="parafac2", device_budget=1, max_block_nnz=900) as gv:
         one = cp.asnumpy(gv.slice_norms(cond, 1))
         np.testing.assert_allclose(one[0], np.sqrt(gv.norm_sq()), rtol=1e-5, atol=1e-5)
+
+
+def _busy_current_stream(cp, n_iter=200_000_000):
+    """Queue a long kernel on the current stream so default-stream work finishes late."""
+    spin = cp.RawKernel(
+        r"""
+        extern "C" __global__ void spin(long long n, float* out) {
+            float acc = 0.0f;
+            for (long long i = 0; i < n; ++i) { acc = acc * 0.999999f + 1.0f; }
+            if (acc == -1.0f) { out[0] = acc; }
+        }
+        """,
+        "spin",
+    )
+    sink = cp.zeros(1, dtype=cp.float32)
+    spin((1,), (1,), (np.int64(n_iter), sink))
+
+
+def test_gpu_stream_orders_after_current_stream(tmp_path):
+    """Products and norms wait for operands/outputs prepared on the current stream (#122).
+
+    Some blocks are resident (decoded at once, with no host read to stall on) and the
+    rest are streamed; a long kernel queued before each call widens the window in which
+    the pipeline streams could otherwise read half-copied operands or unzeroed outputs.
+    """
+    import cupy as cp
+
+    path, va = _write_vcsr_h5ad(tmp_path, n_obs=2000, n_vars=800, density=0.05)
+    assert va.X is not None
+    ref = va.X.normalized("parafac2").to_gpu()
+
+    rng = np.random.default_rng(5)
+    B = rng.normal(size=(va.shape[1], 32))  # NumPy float64: host copy + cast per call
+    C = rng.normal(size=(32, va.shape[0]))
+    cond = rng.integers(0, 4, size=va.shape[0]).astype(np.int32)
+    want_ab = cp.asnumpy(ref @ B.astype(np.float32))
+    want_ca = cp.asnumpy(C.astype(np.float32) @ ref)
+    want_norm = ref.norm_sq()
+    want_slices = cp.asnumpy(ref.slice_norms(cond, 4))
+
+    with open_gpu_stream(path, recipe="parafac2", device_budget=200_000, max_block_nnz=500) as gv:
+        assert 0 < gv.n_resident_blocks < gv.n_blocks
+
+        for _ in range(3):
+            _busy_current_stream(cp)
+            np.testing.assert_allclose(cp.asnumpy(C @ gv), want_ca, rtol=1e-5, atol=1e-4)
+            _busy_current_stream(cp)
+            np.testing.assert_allclose(cp.asnumpy(gv @ B), want_ab, rtol=1e-5, atol=1e-4)
+            _busy_current_stream(cp)
+            ab, ca = gv.matmul_both(B, C)
+            np.testing.assert_allclose(cp.asnumpy(ab), want_ab, rtol=1e-5, atol=1e-4)
+            np.testing.assert_allclose(cp.asnumpy(ca), want_ca, rtol=1e-5, atol=1e-4)
+            _busy_current_stream(cp)
+            np.testing.assert_allclose(gv.norm_sq(), want_norm, rtol=1e-5)
+            _busy_current_stream(cp)
+            np.testing.assert_allclose(cp.asnumpy(gv.slice_norms(cond, 4)), want_slices, rtol=1e-5)
